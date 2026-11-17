@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Player/LostArkCharacter.h"
+#include "Animation/AnimMontage.h"
 #include "Combat/CombatComponent.h"
 #include "TimerManager.h"
 #include "GameFramework/DamageType.h"
@@ -113,6 +114,7 @@ ALostArkCharacter::ALostArkCharacter()
 void ALostArkCharacter::BeginPlay()
 {
 	Super::BeginPlay();
+	StartStartupSequence();
 
 	PlayerController =
 		Cast<ALostArkPlayerController>(GetController());
@@ -169,6 +171,39 @@ void ALostArkCharacter::BeginPlay()
 }
 
 
+void ALostArkCharacter::StartStartupSequence()
+{
+	// 몽타주 설정이 누락되어도 시작 조작 잠금은 3초 뒤 해제한다.
+	constexpr float StartupDuration = 3.f;
+	bStartupActive = true;
+	LockMovement(StartupDuration);
+	GetWorldTimerManager().SetTimer(StartupTimerHandle, this,
+		&ALostArkCharacter::FinishStartupSequence, StartupDuration, false);
+
+	if (IsValid(GetMesh()) && IsValid(StartupMontage) && GetMesh()->GetAnimInstance())
+	{
+		// 애셋의 기본 배율까지 반영하여 전체 동작을 3초에 맞춘다.
+		const float MontageLength = StartupMontage->GetPlayLength();
+		const float RateScale = StartupMontage->RateScale;
+		if (MontageLength > 0.f && FMath::IsFinite(RateScale) && RateScale > 0.f)
+		{
+			if (PlayAnimMontage(StartupMontage.Get(), MontageLength / (StartupDuration * RateScale)) <= 0.f)
+			{
+				UE_LOG(LogTemp, Warning, TEXT("Startup montage failed. Check skeleton and AnimBP slot."));
+			}
+		}
+	}
+	else
+	{
+		UE_LOG(LogTemp, Warning, TEXT("Assign a compatible StartupMontage and animation instance."));
+	}
+}
+
+void ALostArkCharacter::FinishStartupSequence()
+{
+	bStartupActive = false;
+}
+
 void ALostArkCharacter::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
@@ -205,7 +240,7 @@ void ALostArkCharacter::SetCameraArmLength(float Length)
 
 void ALostArkCharacter::Attack(const FHitResult& Point)
 {
-	if (!Point.bBlockingHit || bActionLocked || bMovementLocked || !IsValid(CombatComponent))
+	if (!Point.bBlockingHit || IsActionLocked() || IsMovementLocked() || !IsValid(CombatComponent))
 	{
 		return;
 	}
@@ -241,7 +276,7 @@ void ALostArkCharacter::Attack(const FHitResult& Point)
 
 void ALostArkCharacter::BombAttack(const FHitResult& Point)
 {
-	if (!Point.bBlockingHit || bActionLocked || bMovementLocked)
+	if (!Point.bBlockingHit || IsActionLocked() || IsMovementLocked())
 	{
 		return;
 	}
@@ -442,6 +477,8 @@ void ALostArkCharacter::UnlockAction()
 
 void ALostArkCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	// 레벨 종료 시 시작 연출의 콜백을 정리한다.
+	GetWorldTimerManager().ClearTimer(StartupTimerHandle);
 	GetWorldTimerManager().ClearTimer(MovementLockTimerHandle);
 	GetWorldTimerManager().ClearTimer(ActionLockTimerHandle);
 	GetWorldTimerManager().ClearTimer(BombCoolTimeTimerHandle);

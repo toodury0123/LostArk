@@ -60,9 +60,24 @@ public:
 	// 공격/스킬 경직 중인지
 	bool IsMovementLocked() const
 	{
-		return bMovementLocked;
+		return bMovementLocked || bStartupActive;
 	}
 
+
+public:
+	// 현재 메시와 호환되는 무릎 꿇기/일어서기 시작 몽타주를 지정한다.
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Startup")
+	TObjectPtr<UAnimMontage> StartupMontage = nullptr;
+
+	// 시작 연출 중 카메라를 포함한 조작을 차단할 때 사용한다.
+	bool IsStartupActive() const { return bStartupActive; }
+
+private:
+	// 공격 경직과 독립적으로 시작 연출의 3초 잠금을 관리한다.
+	bool bStartupActive = false;
+	FTimerHandle StartupTimerHandle;
+	void StartStartupSequence(); // 시작 몽타주 재생 및 조작 잠금.
+	void FinishStartupSequence(); // 시작 연출의 잠금만 해제.
 
 private:
 	/*** Camera ***/
@@ -231,7 +246,7 @@ private:
 public:
 	bool IsActionLocked() const
 	{
-		return bActionLocked;
+		return bActionLocked || bStartupActive;
 	}
 	FTimerHandle MovementLockTimerHandle;
 

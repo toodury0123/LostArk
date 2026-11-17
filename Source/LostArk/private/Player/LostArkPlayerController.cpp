@@ -51,7 +51,7 @@ void ALostArkPlayerController::BeginPlay()
             Subsystem->AddMappingContext(IMC_LostArk, 0);
         }
     }
-	LockMove(5.0f);
+	// 시작 조작 잠금은 캐릭터의 3초 연출에서 관리한다.
 }
 
 void ALostArkPlayerController::SetupInputComponent()
@@ -246,7 +246,7 @@ void ALostArkPlayerController::Zoom(const FInputActionValue& inputValue)
 
 	ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(GetCharacter());
 	
-	if (!PlayerCharacter)
+	if (!IsValid(PlayerCharacter) || PlayerCharacter->IsStartupActive())
 	{
 		return;
 	}
