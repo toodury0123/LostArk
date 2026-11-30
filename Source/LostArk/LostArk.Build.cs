@@ -12,7 +12,7 @@ public class LostArk : ModuleRules
 			"Engine", "InputCore", "NavigationSystem", "AIModule", "Niagara", "EnhancedInput", "UMG" });
 
         // 대기/걷기 블렌딩과 기존 Montage 슬롯을 C++ 애님 그래프에서 사용한다.
-        PrivateDependencyModuleNames.Add("AnimGraphRuntime");
+        PrivateDependencyModuleNames.AddRange(new string[] { "AnimGraphRuntime", "SlateCore" });
 
         if (Target.bBuildEditor)
         {

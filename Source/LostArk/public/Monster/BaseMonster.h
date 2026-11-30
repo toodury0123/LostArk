@@ -67,6 +67,10 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Monster")
 	UAnimMontage* DeathMontage;
 
+	// 생성 직후 기존 AI 행동에 앞서 재생할 몽타주다.
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Monster")
+	TObjectPtr<UAnimMontage> RespawnMontage;
+
 // Bool
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Monster")
 	bool bIsDead = false;
@@ -92,6 +96,8 @@ public:
 	// Called when the game starts or when spawned
 	virtual void InitMonster(int HP, float speed, float point, float range);
 	virtual void BeginPlay() override;
+	// 제거될 때 다른 몬스터의 이동 무시 목록에서 이 몬스터를 정리한다.
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 	virtual void OnDamaged(float Damage);
 	virtual void DieProcess();
@@ -108,6 +114,15 @@ public:
 	FORCEINLINE float GetAttackPoint() const { return attackPoint; }
 
 private:
+	// 경로를 찾지 못해도 매 프레임 경로 탐색을 다시 요청하지 않는다.
+	double NextChaseRequestTime = 0.0;
+
+	// 생성 몽타주가 재생되는 동안 이동과 공격 진입을 막는다.
+	bool bIsRespawning = false;
+
+	// 생성 몽타주의 블렌드 아웃까지 끝나면 기존 AI 행동을 재개한다.
+	void OnRespawnMontageEnded(UAnimMontage* Montage, bool bInterrupted);
+
 	void OnDeathMontageEnded(UAnimMontage* Montage, bool bInterrupted);
 
 	// Called every frame

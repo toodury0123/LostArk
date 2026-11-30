@@ -29,6 +29,9 @@ protected:
 	virtual void BeginPlay() override;
 
 private:
+	// 플레이어 사망과 웨이브 완료가 겹쳐도 결과 화면은 한 번만 표시한다.
+	bool bGameOverShown = false;
+
 	int32 CurrentWave = 1;
 	int32 AliveMonsterCount = 0;
 

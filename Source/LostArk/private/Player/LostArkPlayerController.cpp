@@ -19,6 +19,8 @@
 #include "Monster/BaseMonster.h"
 #include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
+#include "InputKeyEventArgs.h"
+#include "Navigation/PathFollowingComponent.h"
 
 ALostArkPlayerController::ALostArkPlayerController()
 {
@@ -66,6 +68,9 @@ void ALostArkPlayerController::SetupInputComponent()
 	if (IsValid(InputComponent))
 	{
 		InputComponent->BindKey(EKeys::SpaceBar, IE_Pressed, this, &ALostArkPlayerController::OnSlide);
+		InputComponent->BindKey(EKeys::Two, IE_Pressed, this, &ALostArkPlayerController::OnGrenade);
+		InputComponent->BindKey(EKeys::Z, IE_Pressed, this, &ALostArkPlayerController::OnPersonalSkill);
+		InputComponent->BindKey(EKeys::T, IE_Pressed, this, &ALostArkPlayerController::ToggleAutoMove);
 	}
 
 	if (UEnhancedInputComponent* EnhancedInput =
@@ -76,6 +81,54 @@ void ALostArkPlayerController::SetupInputComponent()
 		EnhancedInput->BindAction(ia_LeftClick, ETriggerEvent::Triggered, this, &ALostArkPlayerController::OnLeftClick);
 		EnhancedInput->BindAction(ia_Bomb, ETriggerEvent::Started, this, &ALostArkPlayerController::OnBomb
 		);
+	}
+}
+
+bool ALostArkPlayerController::InputKey(const FInputKeyEventArgs& Params)
+{
+	if ((Params.Event == IE_Pressed || Params.Event == IE_DoubleClick)
+		&& Params.Key != EKeys::T && IsAutoMoveActive())
+	{
+		CancelCurrentMove();
+	}
+
+	return Super::InputKey(Params);
+}
+
+bool ALostArkPlayerController::IsAutoMoveActive() const
+{
+	if (!AutoMoveRequestId.IsValid())
+	{
+		return false;
+	}
+
+	const UPathFollowingComponent* PathFollowing = FindComponentByClass<UPathFollowingComponent>();
+	return IsValid(PathFollowing) && PathFollowing->GetStatus() != EPathFollowingStatus::Idle
+		&& PathFollowing->GetCurrentRequestId() == AutoMoveRequestId;
+}
+
+void ALostArkPlayerController::ToggleAutoMove()
+{
+	if (IsAutoMoveActive())
+	{
+		CancelCurrentMove();
+		return;
+	}
+
+	const ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(GetPawn());
+	FVector Destination;
+	if (!bCanMove || !IsValid(PlayerCharacter) || PlayerCharacter->IsActionLocked()
+		|| PlayerCharacter->IsMovementLocked() || !GetMouseWorldLocation(Destination))
+	{
+		return;
+	}
+
+	// ÎàÑÎ•∏ ÏàúÍ∞ÑÏùò Ïª§ÏÑú ÏßÄÏ†êÏúºÎ°ú Í≤ΩÎ°úÎ•º Ìïú Î≤àÎßå ÏöîÏ≤≠ÌïúÎã§.
+	UAIBlueprintHelperLibrary::SimpleMoveToLocation(this, Destination);
+	const UPathFollowingComponent* PathFollowing = FindComponentByClass<UPathFollowingComponent>();
+	if (IsValid(PathFollowing) && PathFollowing->GetStatus() != EPathFollowingStatus::Idle)
+	{
+		AutoMoveRequestId = PathFollowing->GetCurrentRequestId();
 	}
 }
 
@@ -133,8 +186,15 @@ void ALostArkPlayerController::OnLeftClick(const FInputActionValue& InputValue)
 	}
 	
 	FHitResult Hit;
+	FVector2D CursorPosition;
+	if (!GetMousePosition(CursorPosition.X, CursorPosition.Y))
+	{
+		return;
+	}
 
-	if (!GetHitResultUnderCursor(ECC_Visibility, false, Hit))
+	// ±Ÿ¡¢«— ∏ÛΩ∫≈Õ∏¶ ¡∂¡ÿ«“ ∂ß «√∑π¿ÃæÓ ¿⁄Ω≈¿Ã ¡∂¡ÿº±¿ª ∞°∏Æ¡ˆ æ µµ∑œ «—¥Ÿ.
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(BasicAttackTarget), false, PlayerCharacter);
+	if (!GetHitResultAtScreenPosition(CursorPosition, ECC_Visibility, Query, Hit))
 	{
 		return;
 	}
@@ -175,7 +235,7 @@ void ALostArkPlayerController::Attack(const FHitResult& Hit)
 
 void ALostArkPlayerController::Move(const FInputActionValue& InputValue)
 {
-	if (!bCanMove) { return; }
+	if (!bCanMove || IsAutoMoveActive()) { return; }
 	UE_LOG(LogTemp, Error,
 		TEXT("MOVE CALLED / VALUE = %f"),
 		InputValue.Get<float>());
@@ -314,8 +374,29 @@ void ALostArkPlayerController::OnBomb()
 	LostArkCharacter->BombAttack(Hit);
 }
 
+void ALostArkPlayerController::OnGrenade()
+{
+	if (ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(GetPawn()); IsValid(PlayerCharacter))
+	{
+		FHitResult Hit;
+		if (PlayerCharacter->CanGrenade() && GetBombHitUnderCursor(Hit))
+		{
+			PlayerCharacter->GrenadeAttack(Hit);
+		}
+	}
+}
+
+void ALostArkPlayerController::OnPersonalSkill()
+{
+	if (ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(GetPawn()); IsValid(PlayerCharacter))
+	{
+		PlayerCharacter->Skill_Character_Personal();
+	}
+}
+
 void ALostArkPlayerController::CancelCurrentMove()
 {
+	AutoMoveRequestId = FAIRequestID::InvalidRequest;
 	StopMovement();
 }
 
