@@ -84,3 +84,4 @@ public:
 	UPROPERTY(BlueprintReadOnly, Category = "Chaos")
 	int32 TotalMonsterCount = 0;
 };
+ 

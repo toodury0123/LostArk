@@ -75,6 +75,10 @@ public:
 	void OnGrenade();
 	// Z 입력으로 플레이어의 아이덴티티 스킬 사용을 요청한다.
 	void OnPersonalSkill();
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
+	// X 입력으로 현재 조종 중인 캐릭터의 아이덴티티 게이지를 충전한다.
+	void OnFillIdentityGauge();
+#endif
 	// Bomb 조준은 Visibility를 무시하는 몬스터도 찾고, 앞을 막는 벽은 유지한다.
 	UFUNCTION(BlueprintCallable, Category = "Bomb|Targeting")
 	bool GetBombHitFromRay(const FVector& TraceStart, const FVector& TraceEnd, FHitResult& OutHit) const;

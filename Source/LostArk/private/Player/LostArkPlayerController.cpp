@@ -70,6 +70,9 @@ void ALostArkPlayerController::SetupInputComponent()
 		InputComponent->BindKey(EKeys::SpaceBar, IE_Pressed, this, &ALostArkPlayerController::OnSlide);
 		InputComponent->BindKey(EKeys::Two, IE_Pressed, this, &ALostArkPlayerController::OnGrenade);
 		InputComponent->BindKey(EKeys::Z, IE_Pressed, this, &ALostArkPlayerController::OnPersonalSkill);
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
+		InputComponent->BindKey(EKeys::X, IE_Pressed, this, &ALostArkPlayerController::OnFillIdentityGauge);
+#endif
 		InputComponent->BindKey(EKeys::T, IE_Pressed, this, &ALostArkPlayerController::ToggleAutoMove);
 	}
 
@@ -386,11 +389,28 @@ void ALostArkPlayerController::OnGrenade()
 	}
 }
 
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
+void ALostArkPlayerController::OnFillIdentityGauge()
+{
+	ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(GetPawn());
+	if (IsValid(PlayerCharacter) && !PlayerCharacter->IsDead())
+	{
+		PlayerCharacter->FillIdentityGaugeForTesting();
+	}
+}
+#endif
+
 void ALostArkPlayerController::OnPersonalSkill()
 {
 	if (ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(GetPawn()); IsValid(PlayerCharacter))
 	{
-		PlayerCharacter->Skill_Character_Personal();
+		// 기존 범위 스킬 조준을 재사용해 몬스터 위에 커서가 있어도 충격파를 지면에 놓는다.
+		FHitResult Hit;
+		if (GetBombHitUnderCursor(Hit) && Hit.bBlockingHit && Hit.ImpactNormal.Z >= 0.5f
+			&& !Cast<APawn>(Hit.GetActor()))
+		{
+			PlayerCharacter->Skill_Character_Personal(Hit.ImpactPoint);
+		}
 	}
 }
 

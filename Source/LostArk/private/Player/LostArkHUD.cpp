@@ -73,7 +73,16 @@ void ULostArkHUD::UpdateBombCooldown(float Percent)
 void ULostArkHUD::NativeOnInitialized()
 {
     Super::NativeOnInitialized();
-    ConstructIdentityGauge();
+    // 현재 BP_HUD에 배치된 불꽃 게이지를 기존 아이덴티티 갱신 경로에 연결한다.
+    IdentityProgressBar = Cast<UProgressBar>(GetWidgetFromName(TEXT("ProgressBar_102")));
+    if (UProgressBar* Progress = IdentityProgressBar.Get())
+    {
+        Progress->SetPercent(0.f);
+    }
+    else
+    {
+        ConstructIdentityGauge();
+    }
 }
 
 void ULostArkHUD::NativeConstruct()

@@ -224,14 +224,25 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Stats|Identity")
 	void AddIdentityGauge(float Amount);
 
+	// 몬스터 한 마리의 처치 몫만큼 아이덴티티를 충전한다.
+	void ChargeIdentityFromMonster();
+
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
+	// 테스트 입력으로 아이덴티티 게이지를 설정된 최대치까지 충전한다.
+	void FillIdentityGaugeForTesting() { SetIdentityGauge(MaxIdentityGauge); }
+#endif
+
 	UFUNCTION(BlueprintCallable, Category = "Stats|Identity")
 	void ResetIdentityGauge();
 
 	UFUNCTION(BlueprintPure, Category = "Stats|Identity")
 	bool IsIdentityGaugeFull() const;
 
-	// 살아 있고 행동할 수 있는 완충 상태에서 아이덴티티 스킬을 사용한다.
-	bool Skill_Character_Personal();
+	// 몬스터가 추적과 공격을 끝내는 데 사용하는 플레이어 사망 상태다.
+	bool IsDead() const { return bIsDead; }
+
+	// 살아 있고 행동할 수 있는 완충 상태에서 지정한 지점에 아이덴티티 스킬을 사용한다.
+	bool Skill_Character_Personal(const FVector& ImpactPoint);
 
 
 private:
@@ -239,6 +250,26 @@ private:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Stats|Identity",
 		meta = (AllowPrivateAccess = "true", ClampMin = "0.01"))
 	float MaxIdentityGauge = 100.f;
+
+	// 몬스터 한 마리를 처치할 때 충전되는 최대 게이지 대비 백분율이다.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Skill|Identity",
+		meta = (AllowPrivateAccess = "true", ClampMin = "0.0", ClampMax = "100.0", Units = "%"))
+	float IdentityChargePercentPerKill = 10.f;
+
+	// Z 충격파가 범위 안의 각 몬스터에 주는 피해량이다.
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Skill|Identity",
+		meta = (AllowPrivateAccess = "true", ClampMin = "0.0"))
+	float IdentitySkillDamage = 100.f;
+
+	// Z 충격파가 커서로 지정한 지점에서 미치는 피해 반경이다.
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Skill|Identity",
+		meta = (AllowPrivateAccess = "true", ClampMin = "0.0", Units = "cm"))
+	float IdentitySkillRadius = 1000.f;
+
+	// Z 스킬이 발동할 때 커서로 지정한 지점에서 재생하는 Niagara 시스템이다.
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Skill|Identity",
+		meta = (AllowPrivateAccess = "true", DisplayName = "Z Skill Effect"))
+	TObjectPtr<UNiagaraSystem> IdentitySkillEffect;
 
 	UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Category = "Stats|Identity",
 		meta = (AllowPrivateAccess = "true"))

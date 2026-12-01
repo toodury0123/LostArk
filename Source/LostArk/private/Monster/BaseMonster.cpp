@@ -112,7 +112,17 @@ void ABaseMonster::Tick(float DeltaTime)
 	Super::Tick(DeltaTime);
 
 	// 생성 연출이 끝난 뒤부터 매 프레임 기존 추적과 공격 범위를 확인한다.
-	if (bIsRespawning || bIsDead)
+	if (bIsDead)
+		return;
+
+	if (IsValid(targetPlayer) && targetPlayer->IsDead())
+	{
+		StopForDeadTarget(targetPlayer);
+		return;
+	}
+
+	bStoppedForDeadTarget = false;
+	if (bIsRespawning)
 		return;
 
 	if (!IsValid(targetPlayer))
@@ -134,11 +144,36 @@ void ABaseMonster::Tick(float DeltaTime)
 	}
 }
 
+void ABaseMonster::StopForDeadTarget(const ALostArkCharacter* DeadPlayer)
+{
+	if (bIsDead || bStoppedForDeadTarget || targetPlayer != DeadPlayer)
+		return;
+
+	bStoppedForDeadTarget = true;
+
+	// 경로 추적과 남은 이동 입력을 함께 취소해 제자리에서 멈춘다.
+	if (AAIController* MonsterController = Cast<AAIController>(GetController()); IsValid(MonsterController))
+	{
+		MonsterController->StopMovement();
+	}
+	GetCharacterMovement()->StopMovementImmediately();
+	ConsumeMovementInputVector();
+
+	// 공격 플래그가 먼저 초기화된 경우에도 재생 중인 공격 몽타주는 중단한다.
+	GetWorldTimerManager().ClearTimer(AttackTimerHandle);
+	if (UAnimInstance* AnimInstance = GetMesh()->GetAnimInstance();
+		IsValid(AnimInstance) && IsValid(AttackMontage) && AnimInstance->Montage_IsActive(AttackMontage))
+	{
+		AnimInstance->Montage_Stop(0.f, AttackMontage);
+	}
+	ResetAttack();
+}
+
 // ====================== Attack Proccess ==================== //
 
 void ABaseMonster::Attack()
 {
-	if (bIsRespawning || bIsDead || !AttackMontage)
+	if (bIsRespawning || bIsDead || !AttackMontage || !IsValid(targetPlayer) || targetPlayer->IsDead())
 		return;
 
 	if (bIsAttacking)
@@ -182,7 +217,8 @@ void ABaseMonster::Attack()
 
 void ABaseMonster::AttackHit()
 {
-	if (bIsRespawning || bIsDead || !IsValid(targetPlayer))
+	// 사망 직후 같은 프레임에 실행되는 공격 노티파이도 무시한다.
+	if (bIsRespawning || bIsDead || !IsValid(targetPlayer) || targetPlayer->IsDead())
 		return;
 
 	if (!IsTargetInAttackRange())
@@ -209,7 +245,7 @@ float ABaseMonster::TakeDamage(
 )
 {
 	// 리스폰 몽타주가 끝날 때까지 체력을 유지하고 실제 적용된 피해를 0으로 반환한다.
-	if (bIsRespawning)
+	if (bIsRespawning || HasDeadPlayerTarget())
 	{
 		return 0.f;
 	}
@@ -221,6 +257,12 @@ float ABaseMonster::TakeDamage(
 
 void ABaseMonster::OnDamaged(float Damage)
 {
+	// 사망 전에 발사된 투사체나 예약된 피해도 플레이어 사망 뒤에는 적용하지 않는다.
+	if (HasDeadPlayerTarget())
+	{
+		return;
+	}
+
 	currentHP -= Damage;
 
 	if (currentHP <= 0.0f)
@@ -228,6 +270,13 @@ void ABaseMonster::OnDamaged(float Damage)
 		currentHP = 0.0f;
 		DieProcess();
 	}
+}
+
+bool ABaseMonster::HasDeadPlayerTarget() const
+{
+	const ALostArkCharacter* Player = IsValid(targetPlayer) ? targetPlayer
+		: Cast<ALostArkCharacter>(UGameplayStatics::GetPlayerCharacter(this, 0));
+	return IsValid(Player) && Player->IsDead();
 }
 
 void ABaseMonster::DieProcess()
@@ -239,7 +288,14 @@ void ABaseMonster::DieProcess()
 
 	bIsDead = true;
 
-	if (WaveManager)
+	// 배치·웨이브 몬스터 모두 사망 확정 시 한 번만 아이덴티티를 충전한다.
+	if (ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(
+		UGameplayStatics::GetPlayerCharacter(this, 0)); IsValid(PlayerCharacter))
+	{
+		PlayerCharacter->ChargeIdentityFromMonster();
+	}
+
+	if (IsValid(WaveManager))
 	{
 		WaveManager->OnMonsterKilled();
 	}

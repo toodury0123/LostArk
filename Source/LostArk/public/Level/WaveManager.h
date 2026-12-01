@@ -35,6 +35,7 @@ private:
 	int32 CurrentWave = 1;
 	int32 AliveMonsterCount = 0;
 
+
 	int32 FinalWave = 3;
 	int32 GetCurrentWave() { return CurrentWave; }
 

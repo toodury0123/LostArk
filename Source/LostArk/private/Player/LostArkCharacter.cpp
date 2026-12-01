@@ -31,7 +31,11 @@
 #include "GameFramework/SpringArmComponent.h"
 
 #include "Player/LostArkHUD.h"
+#include "Player/IdentityGaugeSubsystem.h"
+#include "Engine/GameInstance.h"
 #include "Level/WaveManager.h"
+#include "Monster/BaseMonster.h"
+#include "EngineUtils.h"
 
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraComponent.h"
@@ -144,6 +148,15 @@ void ALostArkCharacter::BeginPlay()
 	currentHP = maxHP;
 	currentMP = maxMP;
 	MaxIdentityGauge = FMath::IsFinite(MaxIdentityGauge) ? FMath::Max(MaxIdentityGauge, 0.01f) : 100.f;
+
+	// 새 레벨의 HUD가 생성되기 전에 이전 레벨의 충전량을 복원한다.
+	if (UGameInstance* GameInstance = GetGameInstance())
+	{
+		if (const UIdentityGaugeSubsystem* Gauge = GameInstance->GetSubsystem<UIdentityGaugeSubsystem>())
+		{
+			CurrentIdentityGauge = Gauge->GetChargeRatio() * MaxIdentityGauge;
+		}
+	}
 
 	Super::BeginPlay();
 
@@ -1044,15 +1057,40 @@ void ALostArkCharacter::SetIdentityGauge(float Value)
 	}
 
 	CurrentIdentityGauge = NewValue;
+	const float ChargeRatio = CurrentIdentityGauge / MaxIdentityGauge;
+	if (UGameInstance* GameInstance = GetGameInstance())
+	{
+		if (UIdentityGaugeSubsystem* Gauge = GameInstance->GetSubsystem<UIdentityGaugeSubsystem>())
+		{
+			Gauge->SetChargeRatio(ChargeRatio);
+		}
+	}
+
 	if (IsValid(LostArkHUD))
 	{
-		LostArkHUD->UpdateIdentityGauge(CurrentIdentityGauge / MaxIdentityGauge);
+		LostArkHUD->UpdateIdentityGauge(ChargeRatio);
 	}
 }
 
 void ALostArkCharacter::AddIdentityGauge(float Amount)
 {
 	SetIdentityGauge(CurrentIdentityGauge + Amount);
+}
+
+void ALostArkCharacter::ChargeIdentityFromMonster()
+{
+	if (bIsDead || !FMath::IsFinite(IdentityChargePercentPerKill) || IdentityChargePercentPerKill <= 0.f)
+	{
+		return;
+	}
+
+	const float ChargeRatioPerKill = FMath::Min(IdentityChargePercentPerKill, 100.f) / 100.f;
+	const float ChargePerKill = MaxIdentityGauge * ChargeRatioPerKill;
+	const float NewCharge = CurrentIdentityGauge + ChargePerKill;
+	// 반복 덧셈의 오차로 마지막 처치 후 완충 판정이 누락되지 않게 한다.
+	const float FullChargeTolerance = ChargePerKill * 0.001f;
+	SetIdentityGauge(FMath::IsNearlyEqual(NewCharge, MaxIdentityGauge, FullChargeTolerance)
+		? MaxIdentityGauge : NewCharge);
 }
 
 void ALostArkCharacter::ResetIdentityGauge()
@@ -1065,15 +1103,37 @@ bool ALostArkCharacter::IsIdentityGaugeFull() const
 	return CurrentIdentityGauge >= MaxIdentityGauge;
 }
 
-bool ALostArkCharacter::Skill_Character_Personal()
+bool ALostArkCharacter::Skill_Character_Personal(const FVector& ImpactPoint)
 {
-	if (!IsIdentityGaugeFull() || bIsDead || bActionLocked || bMovementLocked)
+	if (ImpactPoint.ContainsNaN() || !IsIdentityGaugeFull() || bIsDead || bActionLocked || bMovementLocked)
 	{
 		return false;
 	}
 
-	// 이번 스킬의 활성화는 자원 소비까지 처리한다.
+	// 비용을 먼저 소비하고 범위 안 살아 있는 몬스터에 기존 피해 경로를 사용한다.
 	ResetIdentityGauge();
+
+	if (IsValid(IdentitySkillEffect))
+	{
+		UNiagaraFunctionLibrary::SpawnSystemAtLocation(this, IdentitySkillEffect, ImpactPoint);
+	}
+
+	if (IdentitySkillRadius > 0.f && IdentitySkillDamage > 0.f)
+	{
+		const double RadiusSquared = FMath::Square(static_cast<double>(IdentitySkillRadius));
+		AController* DamageInstigator = GetController();
+		for (TActorIterator<ABaseMonster> Monster(GetWorld()); Monster; ++Monster)
+		{
+			// 캡슐 하단을 기준으로 지면 충격파의 피해 반경을 판단한다.
+			const float FootOffset = Monster->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+			const FVector MonsterFeet = Monster->GetActorLocation() - FVector(0.f, 0.f, FootOffset);
+			if (!Monster->bIsDead && FVector::DistSquared(ImpactPoint, MonsterFeet) <= RadiusSquared)
+			{
+				UGameplayStatics::ApplyDamage(*Monster, IdentitySkillDamage, DamageInstigator, this,
+					UDamageType::StaticClass());
+			}
+		}
+	}
 	return true;
 }
 
@@ -1081,6 +1141,13 @@ bool ALostArkCharacter::Skill_Character_Personal()
 void ALostArkCharacter::DieProccess()
 {
 	bIsDead = true;
+
+	// 사망을 일으킨 공격까지 같은 프레임에 멈추도록 추적 중인 몬스터에 알린다.
+	for (TActorIterator<ABaseMonster> Monster(GetWorld()); Monster; ++Monster)
+	{
+		Monster->StopForDeadTarget(this);
+	}
+
 	bActionLocked = true;
 	LockMovement(0.f);
 	GetWorldTimerManager().ClearTimer(MovementLockTimerHandle);
