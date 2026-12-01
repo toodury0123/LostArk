@@ -257,12 +257,12 @@ private:
 	float IdentityChargePercentPerKill = 10.f;
 
 	// Z 충격파가 범위 안의 각 몬스터에 주는 피해량이다.
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Skill|Identity",
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Skill|Identity",
 		meta = (AllowPrivateAccess = "true", ClampMin = "0.0"))
 	float IdentitySkillDamage = 100.f;
 
 	// Z 충격파가 커서로 지정한 지점에서 미치는 피해 반경이다.
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Skill|Identity",
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Skill|Identity",
 		meta = (AllowPrivateAccess = "true", ClampMin = "0.0", Units = "cm"))
 	float IdentitySkillRadius = 1000.f;
 
