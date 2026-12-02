@@ -102,8 +102,10 @@ public:
 	// 제거될 때 다른 몬스터의 이동 무시 목록에서 이 몬스터를 정리한다.
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
-	virtual void OnDamaged(float Damage);
-	virtual void DieProcess();
+	// 치명타일 때 전달받은 처치 보상 여부를 사망 처리에 사용한다.
+	virtual void OnDamaged(float Damage, bool bChargeIdentityOnDeath = true);
+	// 사망을 한 번만 처리하고, 보상 대상인 경우 아이덴티티를 충전한다.
+	virtual void DieProcess(bool bChargeIdentityOnDeath = true);
 
 	virtual ALostArkCharacter* FindTarget();
 	virtual void MoveToTarget(float DeltaTime);

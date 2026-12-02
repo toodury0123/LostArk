@@ -624,7 +624,9 @@ void ALostArkCharacter::GrenadeAttack(const FHitResult& Point)
 		{
 			GrenadeProp->SetStaticMesh(GrenadeMesh);
 			GrenadeProp->SetMaterial(0, GrenadeMaterial);
-			GrenadeProp->SetWorldScale3D(FVector(12.0 / Diameter));
+			// 손에 든 상태와 투척 중에 공유하는 수류탄 메시의 최대 폭을 42cm로 맞춘다.
+			constexpr double GrenadeVisualDiameter = 42.0;
+			GrenadeProp->SetWorldScale3D(FVector(GrenadeVisualDiameter / Diameter));
 			GrenadeProp->SetWorldLocation(GetGrenadeHandLocation());
 			GrenadeProp->SetHiddenInGame(false);
 		}
@@ -759,7 +761,7 @@ void ALostArkCharacter::StartBombRecoil()
 	UCharacterMovementComponent* Movement = GetCharacterMovement();
 	UCapsuleComponent* Capsule = GetCapsuleComponent();
 	if (!IsValid(Movement) || !IsValid(Capsule) || !IsValid(GetMesh()) ||
-		!FMath::IsFinite(backwardDistance) || backwardDistance <= 0.f) { return; }
+		!FMath::IsFinite(MoveBackwardDistance) || MoveBackwardDistance <= 0.f) { return; }
 
 	// 이동 잠금으로 MovementMode가 None이어도 실제 바닥에 서 있는지 직접 확인한다.
 	FFindFloorResult Floor;
@@ -778,7 +780,7 @@ void ALostArkCharacter::StartBombRecoil()
 	BombRecoilNavLocation = StartNav.Location;
 	// 반동 기준 위치에는 이미 적용된 피격 흔들림을 저장하지 않는다.
 	BombRecoilMeshLocation = GetMesh()->GetRelativeLocation() - FVector(0.0, DamageShakeOffset, 0.0);
-	BombRecoilDistance = backwardDistance;
+	BombRecoilDistance = MoveBackwardDistance;
 	BombRecoilElapsed = 0.f;
 	bBombRecoiling = true;
 }
@@ -1130,7 +1132,7 @@ bool ALostArkCharacter::Skill_Character_Personal(const FVector& ImpactPoint)
 			if (!Monster->bIsDead && FVector::DistSquared(ImpactPoint, MonsterFeet) <= RadiusSquared)
 			{
 				UGameplayStatics::ApplyDamage(*Monster, IdentitySkillDamage, DamageInstigator, this,
-					UDamageType::StaticClass());
+					UIdentitySkillDamageType::StaticClass());
 			}
 		}
 	}

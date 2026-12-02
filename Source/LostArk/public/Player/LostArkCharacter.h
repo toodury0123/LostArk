@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Character.h"
+#include "GameFramework/DamageType.h"
 #include "InputActionValue.h"
 
 #include "LostArkCharacter.generated.h"
@@ -25,6 +26,13 @@ class UStaticMeshComponent;
 class UStaticMesh;
 class UMaterialInterface;
 class ABombExplosionCloud;
+
+// Z 아이덴티티 스킬의 직접 피해를 다른 공격과 구분한다.
+UCLASS()
+class LOSTARK_API UIdentitySkillDamageType : public UDamageType
+{
+	GENERATED_BODY()
+};
 
 UCLASS(Blueprintable)
 class LOSTARK_API ALostArkCharacter : public ACharacter
@@ -126,7 +134,7 @@ public:
 		return bCanBomb;
 	}
 
-	// 공격/스킬 경직 중인지
+	// 공격/스킬 경직 중인지	
 	bool IsMovementLocked() const
 	{
 		return bMovementLocked;
@@ -353,7 +361,7 @@ public:
 
 	// Bomb 발사 반대 방향으로 물러나는 거리(cm). 0이면 반동 이동과 작은 점프를 생략한다.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Bomb|Recoil", meta = (ClampMin = "0.0", Units = "cm"))
-	float backwardDistance = 50.f;
+	float MoveBackwardDistance = 50.f;
 
 	// 현재 플레이어 스켈레톤의 발사·무릎 굽힘·착지 모션을 반동 진행에 맞춰 재생한다.
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Animation|Bomb")

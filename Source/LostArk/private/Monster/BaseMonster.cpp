@@ -9,6 +9,7 @@
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "EngineUtils.h"
+#include "Engine/DamageEvents.h"
 
 #include "AIController.h"
 #include "Navigation/PathFollowingComponent.h"
@@ -250,12 +251,14 @@ float ABaseMonster::TakeDamage(
 		return 0.f;
 	}
 
-	OnDamaged(DamageAmount);
+	// Z 스킬의 직접 피해로 처치하면 소모한 아이덴티티를 다시 충전하지 않는다.
+	const bool bChargeIdentityOnDeath = DamageEvent.DamageTypeClass != UIdentitySkillDamageType::StaticClass();
+	OnDamaged(DamageAmount, bChargeIdentityOnDeath);
 
 	return DamageAmount;
 }
 
-void ABaseMonster::OnDamaged(float Damage)
+void ABaseMonster::OnDamaged(float Damage, bool bChargeIdentityOnDeath)
 {
 	// 사망 전에 발사된 투사체나 예약된 피해도 플레이어 사망 뒤에는 적용하지 않는다.
 	if (HasDeadPlayerTarget())
@@ -268,7 +271,7 @@ void ABaseMonster::OnDamaged(float Damage)
 	if (currentHP <= 0.0f)
 	{
 		currentHP = 0.0f;
-		DieProcess();
+		DieProcess(bChargeIdentityOnDeath);
 	}
 }
 
@@ -279,7 +282,7 @@ bool ABaseMonster::HasDeadPlayerTarget() const
 	return IsValid(Player) && Player->IsDead();
 }
 
-void ABaseMonster::DieProcess()
+void ABaseMonster::DieProcess(bool bChargeIdentityOnDeath)
 {
 	if (bIsDead)
 	{
@@ -290,7 +293,7 @@ void ABaseMonster::DieProcess()
 
 	// 배치·웨이브 몬스터 모두 사망 확정 시 한 번만 아이덴티티를 충전한다.
 	if (ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(
-		UGameplayStatics::GetPlayerCharacter(this, 0)); IsValid(PlayerCharacter))
+		UGameplayStatics::GetPlayerCharacter(this, 0)); bChargeIdentityOnDeath && IsValid(PlayerCharacter))
 	{
 		PlayerCharacter->ChargeIdentityFromMonster();
 	}

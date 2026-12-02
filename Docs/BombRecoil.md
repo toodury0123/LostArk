@@ -6,11 +6,11 @@ Bomb 사용이 승인되면 발사 방향의 반대로 기본 50cm 물러난다.
 
 `BP_LostArkCharacter > Class Defaults > Bomb > Recoil > Backward Distance`
 
-C++ 변수 이름은 요청한 `float backwardDistance`이며 기본값은 50cm이다. 배치 인스턴스와 Blueprint에서도 조절할 수 있다. 0 또는 음수·유효하지 않은 값은 반동 이동과 작은 점프를 생략한다. 진행 중 값을 바꿔도 현재 반동은 시작 시의 거리를 유지한다.
+C++ 변수 이름은 `float MoveBackwardDistance`이며 기본값은 50cm이다. 배치 인스턴스와 Blueprint에서도 조절할 수 있다. 0 또는 음수·유효하지 않은 값은 반동 이동과 작은 점프를 생략한다. 진행 중 값을 바꿔도 현재 반동은 시작 시의 거리를 유지한다.
 
 ## 변경 위치와 동작
 
-- `Source/LostArk/public/Player/LostArkCharacter.h`: `backwardDistance` 편집 값, 반동 상태 및 시작·갱신·종료 함수 선언 추가.
+- `Source/LostArk/public/Player/LostArkCharacter.h`: `MoveBackwardDistance` 편집 값, 반동 상태 및 시작·갱신·종료 함수 선언 추가.
 - `Source/LostArk/private/Player/LostArkCharacter.cpp`: `BombAttack`에서 발사 방향을 정한 뒤 `StartBombRecoil` 호출. 기존 Tick은 반동이 진행 중일 때만 `UpdateBombRecoil`을 호출한다. `LockMovement`, `EnableMovement`, `EndPlay`에서 반동을 정리한다.
 
 0.28초 동안 부드러운 곡선으로 후퇴하며, 메시만 최대 8cm 올렸다 내린다. 캡슐은 실제 바닥 간격을 유지하므로 카메라·미니맵 높이와 충돌 설정은 바뀌지 않는다. 시작 바닥과 NavMesh를 확인하고, 이동 중 매 단계에서 걸을 수 있는 바닥과 NavMesh 경계를 검사한다. 캡슐 Sweep으로 벽·액터 충돌을 확인하며 막히면 즉시 멈추고 메시 높이를 복구한다. 바닥이나 이동 가능한 NavMesh가 없는 시작점에서는 반동을 시작하지 않는다. 반동이 막혀도 Bomb 피해는 원래 클릭한 위치에 적용된다.
