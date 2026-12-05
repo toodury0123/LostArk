@@ -243,6 +243,11 @@ void AWaveManager::OnCrystalDestroyed()
 
 void AWaveManager::GameOver()
 {
+	if (bGameOverShown)
+	{
+		return;
+	}
+
 	UE_LOG(LogTemp, Error, TEXT("GameOver Called"));
 
 	APlayerController* PC = UGameplayStatics::GetPlayerController(GetWorld(), 0);
@@ -259,6 +264,7 @@ void AWaveManager::GameOver()
 
 		if (Widget)
 		{
+			bGameOverShown = true;
 			UE_LOG(LogTemp, Error, TEXT("GameOver Widget Created"));
 			Widget->AddToViewport(100);
 

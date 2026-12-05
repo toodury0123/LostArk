@@ -1,9 +1,10 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Player/LostArkCharacter.h"
-#include "Animation/AnimMontage.h"
 #include "Combat/CombatComponent.h"
+#include "Combat/BombExplosionCloud.h"
 #include "TimerManager.h"
+#include "NavigationSystem.h"
 #include "GameFramework/DamageType.h"
 #include "Player/LostArkPlayerController.h"
 
@@ -13,8 +14,12 @@
 
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/CapsuleComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Components/ProgressBar.h"
 
+#include "Engine/SkeletalMesh.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/TextureRenderTarget2D.h"
 
 #include "GameFramework/CharacterMovementComponent.h"
@@ -22,9 +27,14 @@
 #include "GameFramework/SpringArmComponent.h"
 
 #include "Player/LostArkHUD.h"
+#include "Player/IdentityGaugeSubsystem.h"
+#include "Engine/GameInstance.h"
 #include "Level/WaveManager.h"
+#include "Monster/BaseMonster.h"
+#include "EngineUtils.h"
 
 #include "NiagaraFunctionLibrary.h"
+#include "NiagaraComponent.h"
 #include "NiagaraSystem.h"
 
 #include "Kismet/GameplayStatics.h"
@@ -62,6 +72,23 @@ ALostArkCharacter::ALostArkCharacter()
 	GetCharacterMovement()->RotationRate = FRotator(0.f, 640.f, 0.f);
 	GetCharacterMovement()->bConstrainToPlane = true;
 	GetCharacterMovement()->bSnapToPlaneAtStart = true;
+
+	// 장식용 총은 오른손 애니메이션만 따라가며 이동/공격/내비게이션 판정에 참여하지 않는다.
+	GunProp = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("GunProp"));
+	GunProp->SetupAttachment(GetMesh(), TEXT("hand_r"));
+	GunProp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	GunProp->SetGenerateOverlapEvents(false);
+	GunProp->SetCanEverAffectNavigation(false);
+	GunProp->SetRelativeScale3D(FVector(0.55f));
+
+	// 수류탄은 이동하는 캐릭터와 독립적인 월드 좌표에서 비행한다.
+	GrenadeProp = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("GrenadeProp"));
+	GrenadeProp->SetupAttachment(GetRootComponent());
+	GrenadeProp->SetAbsolute(true, true, true);
+	GrenadeProp->SetHiddenInGame(true);
+	GrenadeProp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	GrenadeProp->SetGenerateOverlapEvents(false);
+	GrenadeProp->SetCanEverAffectNavigation(false);
 
 	// Camera Boom
 	CameraBoom =
@@ -113,8 +140,21 @@ ALostArkCharacter::ALostArkCharacter()
 
 void ALostArkCharacter::BeginPlay()
 {
+	// 블루프린트와 인스턴스에서 설정한 최대치로 시작 자원을 초기화한다.
+	currentHP = maxHP;
+	currentMP = maxMP;
+	MaxIdentityGauge = FMath::IsFinite(MaxIdentityGauge) ? FMath::Max(MaxIdentityGauge, 0.01f) : 100.f;
+
+	// 새 레벨의 HUD가 생성되기 전에 이전 레벨의 충전량을 복원한다.
+	if (UGameInstance* GameInstance = GetGameInstance())
+	{
+		if (const UIdentityGaugeSubsystem* Gauge = GameInstance->GetSubsystem<UIdentityGaugeSubsystem>())
+		{
+			CurrentIdentityGauge = Gauge->GetChargeRatio() * MaxIdentityGauge;
+		}
+	}
+
 	Super::BeginPlay();
-	StartStartupSequence();
 
 	PlayerController =
 		Cast<ALostArkPlayerController>(GetController());
@@ -153,6 +193,11 @@ void ALostArkCharacter::BeginPlay()
 		if (LostArkHUD)
 		{
 			LostArkHUD->AddToViewport();
+			UpdateVitalsHUD();
+			if (CurrentIdentityGauge > 0.f)
+			{
+				LostArkHUD->UpdateIdentityGauge(CurrentIdentityGauge / MaxIdentityGauge);
+			}
 
 			AWaveManager* WaveManager =
 				Cast<AWaveManager>(
@@ -208,6 +253,63 @@ void ALostArkCharacter::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 
+	// 피격된 동안에만 기존 Tick으로 메시의 흔들림과 감쇠를 부드럽게 갱신한다.
+	if (DamageShakeRemaining > 0.f || DamageShakeOffset != 0.0)
+	{
+		UpdateDamageShake(DeltaSeconds);
+	}
+	
+	// 살아 있는 동안 프레임 경과 시간에 비례해 부족한 HP와 MP를 회복한다.
+	if (currentHP > 0.f)
+	{
+		if (currentHP < maxHP && regenerateHP > 0.f)
+		{
+			SetHP(FMath::Min(currentHP + regenerateHP * DeltaSeconds, maxHP));
+		}
+
+		if (currentMP < maxMP && regenerateMP > 0.f)
+		{
+			SetMP(currentMP + regenerateMP * DeltaSeconds);
+		}
+	}
+	
+	// 투척 중에만 손의 애니메이션 위치나 비행 궤적을 프레임마다 반영한다.
+	UpdateGrenadeFlight(DeltaSeconds);
+
+	// 반동 중에만 기존 Tick에서 캡슐 경로·바닥을 검사하고 작은 점프 자세를 갱신한다.
+	if (bBombRecoiling && DeltaSeconds > 0.f) { UpdateBombRecoil(DeltaSeconds); }
+
+	// 부드러운 슬라이딩과 매 프레임 캡슐 충돌 검사를 위해 기존 Tick을 사용한다.
+	if (bSliding && DeltaSeconds > 0.f)
+	{
+		const float StepTime = FMath::Min(DeltaSeconds, SlideRemainingTime);
+		const float StepDistance = FMath::Min(SlideSpeed * StepTime, SlideRemainingDistance);
+		// NavMesh 경계는 물리 충돌이 없어도 멈추고, 벽·액터는 기존 캡슐 Sweep으로 막는다.
+		FVector NavEnd = SlideNavLocation + SlideDirection * StepDistance;
+		FVector NavHit = SlideNavLocation;
+		const bool bNavBlocked = UNavigationSystemV1::NavigationRaycast(
+			this, SlideNavLocation, NavEnd, NavHit, nullptr, GetController());
+		const float SafeStepDistance = bNavBlocked
+			? FMath::Clamp(FVector::Dist2D(SlideNavLocation, NavHit) - 2.f, 0.f, StepDistance)
+			: StepDistance;
+		FHitResult Hit;
+		AddActorWorldOffset(SlideDirection * SafeStepDistance, true, &Hit);
+		SlideNavLocation += SlideDirection * SafeStepDistance;
+		SlideRemainingTime -= StepTime;
+		SlideRemainingDistance -= StepDistance;
+		if (bNavBlocked || Hit.bBlockingHit || SlideRemainingTime <= KINDA_SMALL_NUMBER || SlideRemainingDistance <= KINDA_SMALL_NUMBER)
+		{
+			EnableMovement();
+		}
+	}
+
+	// 2번 슬롯은 쿨다운 중에만 남은 비율을 HUD에 전달한다.
+	if (IsValid(LostArkHUD) && ActiveGrenadeCooldown > 0.f)
+	{
+		const float Remaining = GetWorldTimerManager().GetTimerRemaining(GrenadeCooldownTimer);
+		LostArkHUD->UpdateGrenadeCooldown(FMath::Clamp(Remaining / ActiveGrenadeCooldown, 0.f, 1.f));
+	}
+
 	if (LostArkHUD && !bCanBomb)
 	{
 		const float Remaining =
@@ -231,6 +333,59 @@ void ALostArkCharacter::SetCameraArmLength(float Length)
 
 	CameraBoom->TargetArmLength =
 		FMath::Clamp(Length, 300.f, 1200.f);
+}
+
+void ALostArkCharacter::Slide()
+{
+	UCharacterMovementComponent* Movement = GetCharacterMovement();
+	if (bSliding || bActionLocked || bMovementLocked || !IsValid(Movement) ||
+		!Movement->IsMovingOnGround() || !FMath::IsFinite(SlideDistance) ||
+		!FMath::IsFinite(SlideDuration) || SlideDistance <= 0.f || SlideDuration < 0.01f)
+	{
+		return;
+	}
+
+	// 입력 순간의 마우스 위치를 고정하며 포인터가 가까우면 그 위치까지만 이동한다.
+	APlayerController* SlideController = Cast<APlayerController>(GetController());
+	FHitResult CursorHit;
+	if (!IsValid(SlideController) ||
+		!SlideController->GetHitResultUnderCursor(ECC_Visibility, false, CursorHit) ||
+		!CursorHit.bBlockingHit)
+	{
+		return;
+	}
+	const FVector ToCursor = CursorHit.ImpactPoint - GetActorLocation();
+	SlideDirection = ToCursor.GetSafeNormal2D();
+	if (SlideDirection.IsNearlyZero()) { return; }
+
+	// 캐릭터 발밑이 이동 가능한 영역인지 확인하고 직선 경계를 따라 검사한다.
+	UNavigationSystemV1* Navigation = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
+	FNavLocation StartNav;
+	const FVector FeetLocation = GetActorLocation() -
+		FVector(0.f, 0.f, GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+	if (!IsValid(Navigation) || !Navigation->ProjectPointToNavigation(FeetLocation, StartNav,
+		FVector(10.f, 10.f, Movement->MaxStepHeight + 10.f), &Movement->GetNavAgentPropertiesRef()))
+	{
+		return;
+	}
+	SlideNavLocation = StartNav.Location;
+	SlideRemainingDistance = FMath::Min(SlideDistance, ToCursor.Size2D());
+	SetActorRotation(SlideDirection.Rotation());
+	SlideRemainingTime = SlideDuration;
+	SlideSpeed = SlideRemainingDistance / SlideDuration;
+	if (AController* MyController = GetController(); IsValid(MyController))
+	{
+		MyController->StopMovement();
+	}
+	// 기존 입력의 이동 잠금 검사를 재사용하고 종료 시 보행을 복구한다.
+	Movement->StopMovementImmediately();
+	Movement->DisableMovement();
+	bMovementLocked = true;
+	bSliding = true;
+	if (IsValid(SlideMontage))
+	{
+		PlayAnimMontage(SlideMontage);
+	}
 }
 
 
@@ -276,20 +431,25 @@ void ALostArkCharacter::Attack(const FHitResult& Point)
 
 void ALostArkCharacter::BombAttack(const FHitResult& Point)
 {
-	if (!Point.bBlockingHit || IsActionLocked() || IsMovementLocked())
+	if (!Point.bBlockingHit || bActionLocked || bMovementLocked)
+	{
+		return;
+	}
+	
+	// 쿨타임 및 마나 부족 검사
+	if (!bCanBomb || currentMP < BombMPCost)
 	{
 		return;
 	}
 
-	if (!bCanBomb)
-	{
-		return;
-	}
+	// 마나 소모 및 HUD 갱신
+	SetMP(currentMP - BombMPCost);
 
 	bCanBomb = false;
 	bBombAttackActive = true;
-
-
+	bCanBomb = false;
+	bBombAttackActive = true;
+	
 	UE_LOG(
 		LogTemp,
 		Error,
@@ -319,11 +479,55 @@ void ALostArkCharacter::BombAttack(const FHitResult& Point)
 	);
 
 	BombLocation = Point.ImpactPoint;
+	// 폭발 중심을 조준 지점에서 플레이어 쪽으로 최대 30cm 당긴다.
+	constexpr float BombCenterBackOffset = 30.f;
+	const FVector TowardPlayer = GetActorLocation() - BombLocation;
+	BombLocation += TowardPlayer.GetSafeNormal2D()
+		* FMath::Min(TowardPlayer.Size2D(), BombCenterBackOffset);
+
+	// 기존 AttackBomb 알림 시점을 유지하되, 다른 스켈레톤/애님 클래스에서도 피해는 보장한다.
+	float DamageDelay = 0.f;
+	if (IsValid(BombMontage))
+	{
+		for (const FAnimNotifyEvent& Notify : BombMontage->Notifies)
+		{
+			if (Notify.NotifyName == TEXT("AttackBomb"))
+			{
+				DamageDelay = FMath::IsFinite(Notify.GetTriggerTime())
+					? FMath::Max(0.f, Notify.GetTriggerTime()) : 0.f;
+				break;
+			}
+		}
+	}
+	if (DamageDelay > 0.f)
+	{
+		GetWorldTimerManager().SetTimer(BombDamageTimerHandle, this,
+			&ALostArkCharacter::BombHit, DamageDelay, false);
+	}
+	else
+	{
+		BombDamageTimerHandle = GetWorldTimerManager().SetTimerForNextTick(this, &ALostArkCharacter::BombHit);
+	}
+
+	// 연출은 피해 판정과 같은 폭발 중심에 즉시 표시한다.
+	const ABombExplosionCloud* CloudDefaults = BombCloudEffectClass
+		? BombCloudEffectClass->GetDefaultObject<ABombExplosionCloud>() : nullptr;
+	if (bEnableBombExplosionCloud && IsValid(CloudDefaults) && IsValid(CloudDefaults->CloudSystem) && CloudDefaults->CloudMaterial != nullptr)
+	{
+		const FTransform EffectTransform(FRotator::ZeroRotator, BombLocation + FVector(0.f, 0.f, 2.f));
+		ABombExplosionCloud* Explosion = GetWorld()->SpawnActorDeferred<ABombExplosionCloud>(
+			BombCloudEffectClass, EffectTransform, this, this, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+		if (IsValid(Explosion))
+		{
+			Explosion->InitializeExplosion(BombExplosionCloudRange, BombEffectDuration, BombOuterColor, BombInnerColor);
+			UGameplayStatics::FinishSpawningActor(Explosion, EffectTransform);
+		}
+	}
 
 	LockMovement(BombLockDuration);
 
 	FVector Direction =
-		BombLocation - GetActorLocation();
+		Point.ImpactPoint - GetActorLocation();
 
 	Direction.Z = 0.f;
 
@@ -331,7 +535,15 @@ void ALostArkCharacter::BombAttack(const FHitResult& Point)
 	{
 		SetActorRotation(Direction.Rotation());
 	}
+	StartBombRecoil();
 
+	// 기존 Blueprint의 모션·Notify·데미지 시점과 독립적으로 실제 사용에만 총구 효과를 표시한다.
+	if (IsValid(BombMuzzleEffect) && IsValid(GunProp) && IsValid(GunProp->GetStaticMesh()))
+	{
+		UGameplayStatics::SpawnEmitterAttached(BombMuzzleEffect, GunProp, NAME_None,
+			BombMuzzleTransform.GetLocation(), BombMuzzleTransform.Rotator(), BombMuzzleTransform.GetScale3D(),
+			EAttachLocation::KeepRelativeOffset, true);
+	}
 	// Bomb montage playback remains owned by the existing Blueprint/AnimBP.
 
 }
@@ -350,6 +562,272 @@ void ALostArkCharacter::ResetBombCoolTime()
 }
 
 
+bool ALostArkCharacter::CanGrenade() const
+{
+	return currentHP > 0.f
+		&& currentMP >= GrenadeMPCost
+		&& !bActionLocked
+		&& !bMovementLocked
+		&& ActiveGrenadeCooldown <= 0.f
+		&& !bGrenadeInFlight
+		&& !GetWorldTimerManager()
+			.IsTimerActive(GrenadeReleaseTimer);
+
+}
+
+void ALostArkCharacter::GrenadeAttack(const FHitResult& Point)
+{
+	if (!Point.bBlockingHit || !CanGrenade()
+		|| !IsValid(CombatComponent))
+	{
+		return;
+	}
+
+	// 마나 소모
+	SetMP(currentMP - GrenadeMPCost);
+	
+	const FVector Direction = (Point.ImpactPoint - GetActorLocation()).GetSafeNormal2D();
+	if (!Direction.IsNearlyZero())
+	{
+		SetActorRotation(Direction.Rotation());
+	}
+
+	// AM_Grenade의 오른손 릴리스 키에 맞춰 손에서 소품을 놓는다.
+	const float ReleaseDelay = IsValid(GrenadeMontage) && PlayAnimMontage(GrenadeMontage) > 0.f ? 0.60f : 0.12f;
+	bActionLocked = true;
+	GetWorldTimerManager().SetTimer(ActionLockTimerHandle, this, &ALostArkCharacter::UnlockAction,
+		ReleaseDelay, false);
+	LockMovement(ReleaseDelay);
+
+	GrenadeTarget = Point.ImpactPoint;
+	// 손을 떠난 뒤의 비행 시간을 기존 설정값보다 30% 줄인다.
+	constexpr float GrenadeFlightDurationScale = 0.7f;
+	const float FlightDuration = FMath::IsFinite(GrenadeFuse) ? GrenadeFuse : 0.65f;
+	ActiveGrenadeFlightDuration = FMath::Max(FlightDuration * GrenadeFlightDurationScale, 0.05f);
+	const float Cooldown = FMath::IsFinite(GrenadeCooldown) ? GrenadeCooldown : 5.f;
+	ActiveGrenadeCooldown = FMath::Max(Cooldown, ReleaseDelay + ActiveGrenadeFlightDuration);
+
+	if (IsValid(GrenadeProp) && IsValid(GrenadeMesh))
+	{
+		const FVector Extent = GrenadeMesh->GetBounds().BoxExtent;
+		const double Diameter = 2.0 * Extent.GetMax();
+		if (Diameter > UE_KINDA_SMALL_NUMBER)
+		{
+			GrenadeProp->SetStaticMesh(GrenadeMesh);
+			GrenadeProp->SetMaterial(0, GrenadeMaterial);
+			// 손에 든 상태와 투척 중에 공유하는 수류탄 메시의 최대 폭을 42cm로 맞춘다.
+			constexpr double GrenadeVisualDiameter = 42.0;
+			GrenadeProp->SetWorldScale3D(FVector(GrenadeVisualDiameter / Diameter));
+			GrenadeProp->SetWorldLocation(GetGrenadeHandLocation());
+			GrenadeProp->SetHiddenInGame(false);
+		}
+	}
+
+	// 오른손으로 수류탄을 쥔 동안 총 소품이 겹치지 않게 한다.
+	bRestoreGrenadeGun = IsValid(GunProp) && !GunProp->bHiddenInGame;
+	if (bRestoreGrenadeGun)
+	{
+		GunProp->SetHiddenInGame(true);
+	}
+
+	GetWorldTimerManager().SetTimer(GrenadeReleaseTimer, this, &ALostArkCharacter::ReleaseGrenade,
+		ReleaseDelay, false);
+	GetWorldTimerManager().SetTimer(GrenadeCooldownTimer, this, &ALostArkCharacter::ResetGrenadeCooldown,
+		ActiveGrenadeCooldown, false);
+	if (IsValid(LostArkHUD))
+	{
+		LostArkHUD->UpdateGrenadeCooldown(1.f);
+	}
+}
+
+FVector ALostArkCharacter::GetGrenadeHandLocation() const
+{
+	const USkeletalMeshComponent* CharacterMesh = GetMesh();
+	if (IsValid(CharacterMesh) && CharacterMesh->GetBoneIndex(TEXT("hand_r")) != INDEX_NONE)
+	{
+		const FVector Hand = CharacterMesh->GetSocketLocation(TEXT("hand_r"));
+		const FVector Knuckle = CharacterMesh->DoesSocketExist(TEXT("middle_01_r"))
+			? CharacterMesh->GetSocketLocation(TEXT("middle_01_r")) : Hand;
+		return FMath::Lerp(Hand, Knuckle, 0.65f) + GetActorForwardVector() * 3.f;
+	}
+
+	return GetActorLocation() + GetActorForwardVector() * 35.f;
+}
+
+void ALostArkCharacter::ReleaseGrenade()
+{
+	GrenadeFlightStart = GetGrenadeHandLocation();
+	GrenadeFlightElapsed = 0.f;
+	GrenadeArcHeight = FMath::Clamp(FVector::Dist2D(GrenadeFlightStart, GrenadeTarget) * 0.18, 95.0, 220.0);
+	bGrenadeInFlight = true;
+}
+
+void ALostArkCharacter::UpdateGrenadeFlight(float DeltaSeconds)
+{
+	if (GetWorldTimerManager().IsTimerActive(GrenadeReleaseTimer))
+	{
+		if (IsValid(GrenadeProp))
+		{
+			GrenadeProp->SetWorldLocation(GetGrenadeHandLocation());
+		}
+		return;
+	}
+
+	if (!bGrenadeInFlight)
+	{
+		return;
+	}
+
+	GrenadeFlightElapsed += DeltaSeconds;
+	const float Alpha = FMath::Clamp(GrenadeFlightElapsed / ActiveGrenadeFlightDuration, 0.f, 1.f);
+	if (IsValid(GrenadeProp))
+	{
+		// 두 끝점을 잇는 직선 위에 포물선 높이를 더한다.
+		const FVector LandingCenter = GrenadeTarget + FVector(0.f, 0.f, 6.f);
+		FVector Position = FMath::Lerp(GrenadeFlightStart, LandingCenter, Alpha);
+		Position.Z += 4.f * GrenadeArcHeight * Alpha * (1.f - Alpha);
+		GrenadeProp->SetWorldLocationAndRotation(Position, FRotator(360.f * Alpha, 0.f, 0.f));
+	}
+	if (Alpha >= 1.f)
+	{
+		bGrenadeInFlight = false;
+		if (IsValid(GrenadeProp))
+		{
+			GrenadeProp->SetHiddenInGame(true);
+		}
+		if (bRestoreGrenadeGun && IsValid(GunProp))
+		{
+			GunProp->SetHiddenInGame(false);
+		}
+		bRestoreGrenadeGun = false;
+		DetonateGrenade(GrenadeTarget);
+	}
+}
+
+void ALostArkCharacter::DetonateGrenade(FVector Location)
+{
+	UWorld* World = GetWorld();
+	if (!IsValid(World) || !IsValid(CombatComponent))
+	{
+		return;
+	}
+
+	UNiagaraSystem* Effect = GrenadeEffect.Get();
+	if (!IsValid(Effect))
+	{
+		// 전용 Niagara가 없으면 기존 폭발 구름을 Grenade 반경과 색으로 재사용한다.
+		const ABombExplosionCloud* CloudDefaults = BombCloudEffectClass
+			? BombCloudEffectClass->GetDefaultObject<ABombExplosionCloud>() : nullptr;
+		ABombExplosionCloud* Explosion = nullptr;
+		if (IsValid(CloudDefaults) && IsValid(CloudDefaults->CloudSystem) && IsValid(CloudDefaults->CloudMaterial))
+		{
+			const FTransform EffectTransform(FRotator::ZeroRotator, Location + FVector(0.f, 0.f, 2.f));
+			Explosion = World->SpawnActorDeferred<ABombExplosionCloud>(
+				BombCloudEffectClass, EffectTransform, this, this, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+			if (IsValid(Explosion))
+			{
+				Explosion->InitializeExplosion(GrenadeRadius, 0.85f,
+					FLinearColor(1.f, 0.14f, 0.012f), FLinearColor(1.f, 0.65f, 0.03f));
+				Explosion->FinishSpawning(EffectTransform);
+			}
+		}
+
+		Effect = IsValid(Explosion) ? nullptr : AttackEffect;
+	}
+
+	CombatComponent->ExecuteBasicAttack(Location, GrenadeDamage, GrenadeRadius, Effect);
+}
+
+void ALostArkCharacter::ResetGrenadeCooldown()
+{
+	ActiveGrenadeCooldown = 0.f;
+	if (IsValid(LostArkHUD))
+	{
+		LostArkHUD->UpdateGrenadeCooldown(0.f);
+	}
+}
+
+void ALostArkCharacter::StartBombRecoil()
+{
+	UCharacterMovementComponent* Movement = GetCharacterMovement();
+	UCapsuleComponent* Capsule = GetCapsuleComponent();
+	if (!IsValid(Movement) || !IsValid(Capsule) || !IsValid(GetMesh()) ||
+		!FMath::IsFinite(MoveBackwardDistance) || MoveBackwardDistance <= 0.f) { return; }
+
+	// 이동 잠금으로 MovementMode가 None이어도 실제 바닥에 서 있는지 직접 확인한다.
+	FFindFloorResult Floor;
+	Movement->ComputeFloorDist(GetActorLocation(), Movement->MaxStepHeight + 5.f,
+		Movement->MaxStepHeight + 5.f, Floor, Capsule->GetScaledCapsuleRadius());
+	if (!Floor.IsWalkableFloor() || Floor.GetDistanceToFloor() < 0.f ||
+		Floor.GetDistanceToFloor() > UCharacterMovementComponent::MAX_FLOOR_DIST) { return; }
+
+	UNavigationSystemV1* Navigation = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
+	FNavLocation StartNav;
+	const FVector Feet = GetActorLocation() - FVector(0.f, 0.f, Capsule->GetScaledCapsuleHalfHeight());
+	if (!IsValid(Navigation) || !Navigation->ProjectPointToNavigation(Feet, StartNav,
+		FVector(10.f, 10.f, Movement->MaxStepHeight + 10.f), &Movement->GetNavAgentPropertiesRef())) { return; }
+
+	BombRecoilDirection = -GetActorForwardVector().GetSafeNormal2D();
+	BombRecoilNavLocation = StartNav.Location;
+	// 반동 기준 위치에는 이미 적용된 피격 흔들림을 저장하지 않는다.
+	BombRecoilMeshLocation = GetMesh()->GetRelativeLocation() - FVector(0.0, DamageShakeOffset, 0.0);
+	BombRecoilDistance = MoveBackwardDistance;
+	BombRecoilElapsed = 0.f;
+	bBombRecoiling = true;
+}
+
+
+void ALostArkCharacter::UpdateBombRecoil(float DeltaSeconds)
+{
+	UCharacterMovementComponent* Movement = GetCharacterMovement();
+	UCapsuleComponent* Capsule = GetCapsuleComponent();
+	if (!IsValid(Movement) || !IsValid(Capsule) || !IsValid(GetMesh())) { StopBombRecoil(); return; }
+
+	constexpr float Duration = BombRecoilDuration;
+	constexpr float HopHeight = 8.f;
+	const float OldAlpha = FMath::Clamp(BombRecoilElapsed / Duration, 0.f, 1.f);
+	BombRecoilElapsed = FMath::Min(BombRecoilElapsed + DeltaSeconds, Duration);
+	const float Alpha = BombRecoilElapsed / Duration;
+	// 프레임률과 관계없이 지정한 거리에서 부드럽게 출발·정지한다.
+	const auto Ease = [](float T) { return T * T * (3.f - 2.f * T); };
+	const float StepDistance = BombRecoilDistance * (Ease(Alpha) - Ease(OldAlpha));
+	const FVector NavEnd = BombRecoilNavLocation + BombRecoilDirection * StepDistance;
+	FVector NavHit = BombRecoilNavLocation;
+	const bool bNavBlocked = UNavigationSystemV1::NavigationRaycast(
+		this, BombRecoilNavLocation, NavEnd, NavHit, nullptr, GetController());
+	const float SafeDistance = bNavBlocked
+		? FMath::Clamp(FVector::Dist2D(BombRecoilNavLocation, NavHit) - 2.f, 0.f, StepDistance)
+		: StepDistance;
+
+	const FVector Before = GetActorLocation();
+	FVector Proposed = Before + BombRecoilDirection * SafeDistance;
+	FFindFloorResult Floor;
+	Movement->ComputeFloorDist(Proposed, Movement->MaxStepHeight + 5.f,
+		Movement->MaxStepHeight + 5.f, Floor, Capsule->GetScaledCapsuleRadius());
+	if (!Floor.IsWalkableFloor() || Floor.GetDistanceToFloor() < 0.f) { StopBombRecoil(); return; }
+	const float FloorGap = (UCharacterMovementComponent::MIN_FLOOR_DIST +
+		UCharacterMovementComponent::MAX_FLOOR_DIST) * 0.5f;
+	Proposed.Z += FloorGap - Floor.GetDistanceToFloor();
+	FHitResult Hit;
+	AddActorWorldOffset(Proposed - Before, true, &Hit);
+	BombRecoilNavLocation += GetActorLocation() - Before;
+	if (bNavBlocked || Hit.bBlockingHit || Alpha >= 1.f) { StopBombRecoil(); return; }
+
+	// 캡슐은 접지 상태를 유지하고 메시만 올려 충돌·카메라·미니맵의 높이는 바꾸지 않는다.
+	GetMesh()->SetRelativeLocation(BombRecoilMeshLocation + FVector(0.0, DamageShakeOffset, HopHeight * FMath::Sin(PI * Alpha)));
+}
+
+
+void ALostArkCharacter::StopBombRecoil()
+{
+	if (bBombRecoiling && IsValid(GetMesh()))
+	{
+		GetMesh()->SetRelativeLocation(BombRecoilMeshLocation + FVector(0.0, DamageShakeOffset, 0.0));
+	}
+	bBombRecoiling = false;
+}
+
+
 // ============================================================
 // Bomb Notify
 // ============================================================
@@ -364,6 +842,8 @@ void ALostArkCharacter::BombHit()
 
 	// 한 번만 공격 가능
 	bBombAttackActive = false;
+	// 기존 Blueprint 알림이 먼저 호출해도 예약된 피해와 중복 적용하지 않는다.
+	GetWorldTimerManager().ClearTimer(BombDamageTimerHandle);
 
 	UE_LOG(
 		LogTemp,
@@ -380,21 +860,6 @@ void ALostArkCharacter::BombHit()
 	//	false,
 	//	2.f
 	//);
-
-	if (BombEffect)
-	{
-		UNiagaraFunctionLibrary::SpawnSystemAtLocation(
-			GetWorld(),
-			BombEffect,
-			BombLocation,
-			FRotator::ZeroRotator,
-			FVector::OneVector,
-			true,
-			true,
-			ENCPoolMethod::None,
-			true
-		);
-	}
 
 	TArray<AActor*> IgnoreActors;
 	IgnoreActors.Add(this);
@@ -421,6 +886,14 @@ void ALostArkCharacter::LockMovement(
 	float Duration
 )
 {
+	// 다른 이동 잠금이 시작되면 진행 중인 반동과 메시 높이를 정리한다.
+	StopBombRecoil();
+	// 외부 경직이 발생하면 슬라이딩을 중단하고 해당 경직을 따른다.
+	if (bSliding)
+	{
+		bSliding = false;
+		if (IsValid(SlideMontage)) { StopAnimMontage(SlideMontage); }
+	}
 	const float SafeDuration = FMath::IsFinite(Duration)
 		? FMath::Max(Duration, KINDA_SMALL_NUMBER) : KINDA_SMALL_NUMBER;
 	// A repeated lock must not shorten an existing longer lock.
@@ -465,6 +938,10 @@ void ALostArkCharacter::LockMovement(
 
 void ALostArkCharacter::EnableMovement()
 {
+	StopBombRecoil();
+	// 벽에 닿거나 이동 시간이 끝나면 슬라이딩 자세에서도 복귀한다.
+	if (bSliding && IsValid(SlideMontage)) { StopAnimMontage(SlideMontage); }
+	bSliding = false;
 	GetWorldTimerManager().ClearTimer(MovementLockTimerHandle);
 	bMovementLocked = false;
 	GetCharacterMovement()->SetMovementMode(MOVE_Walking);
@@ -477,11 +954,13 @@ void ALostArkCharacter::UnlockAction()
 
 void ALostArkCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	// 레벨 종료 시 시작 연출의 콜백을 정리한다.
-	GetWorldTimerManager().ClearTimer(StartupTimerHandle);
 	GetWorldTimerManager().ClearTimer(MovementLockTimerHandle);
 	GetWorldTimerManager().ClearTimer(ActionLockTimerHandle);
+	GetWorldTimerManager().ClearTimer(DeathPoseTimerHandle);
 	GetWorldTimerManager().ClearTimer(BombCoolTimeTimerHandle);
+	GetWorldTimerManager().ClearTimer(BombDamageTimerHandle);
+	GetWorldTimerManager().ClearTimer(GrenadeReleaseTimer);
+	GetWorldTimerManager().ClearTimer(GrenadeCooldownTimer);
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -492,18 +971,160 @@ void ALostArkCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void ALostArkCharacter::SetHP(float HP)
 {
-	currentHP = HP;
+	if (bIsDead)
+	{
+		return;
+	}
+
+	// 체력 계산은 유지하고, 감소 시 가능한 경우에만 피격 연출을 추가한다.
+	const bool bTookDamage = currentHP > 0.f && HP < currentHP;
+	const bool bShouldReact = HP < currentHP && HP > 0.f;
+	currentHP = FMath::Max(0.f, HP);
+	if (bTookDamage && FMath::IsFinite(DamageShakeStrength) && DamageShakeStrength > 0.f)
+	{
+		DamageShakeRemaining = DamageShakeDuration;
+	}
+	UpdateVitalsHUD();
 
 	if (currentHP <= 0.f)
 	{
 		DieProccess();
 	}
+	else if (bShouldReact && !bMovementLocked && !bActionLocked && IsValid(HitMontage))
+	{
+		PlayAnimMontage(HitMontage);
+	}
 }
 
+void ALostArkCharacter::UpdateDamageShake(float DeltaSeconds)
+{
+	constexpr float Cycles = 3.f;
+	DamageShakeRemaining = FMath::Max(0.f, DamageShakeRemaining - DeltaSeconds);
+	const float RemainingRatio = DamageShakeRemaining / DamageShakeDuration;
+	const float Strength = FMath::IsFinite(DamageShakeStrength) ? FMath::Max(0.f, DamageShakeStrength) : 0.f;
+	const double Offset = Strength * FMath::Square(RemainingRatio)
+		* FMath::Sin((1.f - RemainingRatio) * 2.f * PI * Cycles);
+
+	if (USkeletalMeshComponent* CharacterMesh = GetMesh(); IsValid(CharacterMesh))
+	{
+		// 캡슐과 카메라는 건드리지 않고, 이전 프레임과의 메시 변위 차이만 적용한다.
+		CharacterMesh->AddRelativeLocation(FVector(0.0, Offset - DamageShakeOffset, 0.0));
+		DamageShakeOffset = Offset;
+	}
+	else
+	{
+		DamageShakeOffset = 0.0;
+		DamageShakeRemaining = 0.f;
+	}
+}
+
+void ALostArkCharacter::PlayFallDownMotion()
+{
+	// 사망/넉다운 규칙을 새로 만들지 않고 요청된 모션만 외부에서 호출할 수 있다.
+	if (bMovementLocked || bActionLocked || !IsValid(FallDownMontage)) { return; }
+	const float Duration = PlayAnimMontage(FallDownMontage);
+	if (Duration > 0.f) { LockMovement(Duration); }
+}
 
 void ALostArkCharacter::SetMP(float MP)
 {
-	currentMP = MP;
+	currentMP = FMath::Clamp(MP, 0.f, maxMP);
+
+	UpdateVitalsHUD();
+}
+
+void ALostArkCharacter::SetIdentityGauge(float Value)
+{
+	if (FMath::IsNaN(Value))
+	{
+		return;
+	}
+
+	const float NewValue = FMath::Clamp(Value, 0.f, MaxIdentityGauge);
+	if (CurrentIdentityGauge == NewValue)
+	{
+		return;
+	}
+
+	CurrentIdentityGauge = NewValue;
+	const float ChargeRatio = CurrentIdentityGauge / MaxIdentityGauge;
+	if (UGameInstance* GameInstance = GetGameInstance())
+	{
+		if (UIdentityGaugeSubsystem* Gauge = GameInstance->GetSubsystem<UIdentityGaugeSubsystem>())
+		{
+			Gauge->SetChargeRatio(ChargeRatio);
+		}
+	}
+
+	if (IsValid(LostArkHUD))
+	{
+		LostArkHUD->UpdateIdentityGauge(ChargeRatio);
+	}
+}
+
+void ALostArkCharacter::AddIdentityGauge(float Amount)
+{
+	SetIdentityGauge(CurrentIdentityGauge + Amount);
+}
+
+void ALostArkCharacter::ChargeIdentityFromMonster()
+{
+	if (bIsDead || !FMath::IsFinite(IdentityChargePercentPerKill) || IdentityChargePercentPerKill <= 0.f)
+	{
+		return;
+	}
+
+	const float ChargeRatioPerKill = FMath::Min(IdentityChargePercentPerKill, 100.f) / 100.f;
+	const float ChargePerKill = MaxIdentityGauge * ChargeRatioPerKill;
+	const float NewCharge = CurrentIdentityGauge + ChargePerKill;
+	// 반복 덧셈의 오차로 마지막 처치 후 완충 판정이 누락되지 않게 한다.
+	const float FullChargeTolerance = ChargePerKill * 0.001f;
+	SetIdentityGauge(FMath::IsNearlyEqual(NewCharge, MaxIdentityGauge, FullChargeTolerance)
+		? MaxIdentityGauge : NewCharge);
+}
+
+void ALostArkCharacter::ResetIdentityGauge()
+{
+	SetIdentityGauge(0.f);
+}
+
+bool ALostArkCharacter::IsIdentityGaugeFull() const
+{
+	return CurrentIdentityGauge >= MaxIdentityGauge;
+}
+
+bool ALostArkCharacter::Skill_Character_Personal(const FVector& ImpactPoint)
+{
+	if (ImpactPoint.ContainsNaN() || !IsIdentityGaugeFull() || bIsDead || bActionLocked || bMovementLocked)
+	{
+		return false;
+	}
+
+	// 비용을 먼저 소비하고 범위 안 살아 있는 몬스터에 기존 피해 경로를 사용한다.
+	ResetIdentityGauge();
+
+	if (IsValid(IdentitySkillEffect))
+	{
+		UNiagaraFunctionLibrary::SpawnSystemAtLocation(this, IdentitySkillEffect, ImpactPoint);
+	}
+
+	if (IdentitySkillRadius > 0.f && IdentitySkillDamage > 0.f)
+	{
+		const double RadiusSquared = FMath::Square(static_cast<double>(IdentitySkillRadius));
+		AController* DamageInstigator = GetController();
+		for (TActorIterator<ABaseMonster> Monster(GetWorld()); Monster; ++Monster)
+		{
+			// 캡슐 하단을 기준으로 지면 충격파의 피해 반경을 판단한다.
+			const float FootOffset = Monster->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+			const FVector MonsterFeet = Monster->GetActorLocation() - FVector(0.f, 0.f, FootOffset);
+			if (!Monster->bIsDead && FVector::DistSquared(ImpactPoint, MonsterFeet) <= RadiusSquared)
+			{
+				UGameplayStatics::ApplyDamage(*Monster, IdentitySkillDamage, DamageInstigator, this,
+					UIdentitySkillDamageType::StaticClass());
+			}
+		}
+	}
+	return true;
 }
 
 

@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/PlayerController.h"
 #include "InputActionValue.h"
+#include "AITypes.h"
 
 class UInputMappingContext;
 class UInputAction;
@@ -25,7 +26,10 @@ public:
 	ALostArkPlayerController();
 
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void SetupInputComponent() override;
+	// 새 버튼 입력으로 자동 이동을 취소하고 기존 입력 처리로 넘긴다.
+	virtual bool InputKey(const FInputKeyEventArgs& Params) override;
 
 	FORCEINLINE UInputMappingContext* GetIMC() const { return IMC_LostArk; }
 
@@ -44,6 +48,10 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Move")
 	UNiagaraSystem* MoveClickEffect = nullptr;
 	
+	// 시작 후 이동과 슬라이딩을 기다리는 시간. 0초이면 즉시 허용한다.
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Move", meta = (ClampMin = "0.0", Units = "s"))
+	float StartDelay = 1.f;
+
 	bool bLeftClickDown = false;
 	bool bRightClickDown = false;
 
@@ -51,16 +59,6 @@ public:
 	FORCEINLINE bool IsRightClickDown() const { return bRightClickDown; }
 
 	void OnLeftClick(const FInputActionValue& InputValue);
-
-	// To Move Lock
-private:
-	bool bCanMove = true;
-
-	FTimerHandle MoveLockTimerHandle;
-
-	void LockMove(float Duration);
-	void UnlockMove();
-
 
 public:
 
@@ -73,7 +71,33 @@ public:
 	
 	void Move(const struct FInputActionValue& inputValue);
 	void OnBomb();
+	// 숫자 2로 커서 위치에 Grenade를 사용한다.
+	void OnGrenade();
+	// Z 입력으로 플레이어의 아이덴티티 스킬 사용을 요청한다.
+	void OnPersonalSkill();
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
+	// X 입력으로 현재 조종 중인 캐릭터의 아이덴티티 게이지를 충전한다.
+	void OnFillIdentityGauge();
+#endif
+	// Bomb 조준은 Visibility를 무시하는 몬스터도 찾고, 앞을 막는 벽은 유지한다.
+	UFUNCTION(BlueprintCallable, Category = "Bomb|Targeting")
+	bool GetBombHitFromRay(const FVector& TraceStart, const FVector& TraceEnd, FHitResult& OutHit) const;
+	// 스페이스바 입력으로 마우스 방향 슬라이딩을 요청한다.
+	void OnSlide();
 
 private:
+	// T로 보낸 경로 요청만 추적해 우클릭 이동과 구분한다.
+	FAIRequestID AutoMoveRequestId;
+	bool IsAutoMoveActive() const;
+	void ToggleAutoMove();
+
+	// 시작 대기 중에만 사용하는 이동 잠금과 해제 타이머.
+	bool bCanMove = true;
+	FTimerHandle MoveLockTimerHandle;
+	void LockMove(float Duration);
+	void UnlockMove();
+
 	void CancelCurrentMove();
+	// 실제 커서와 자동 검증이 같은 Bomb 표적 판정 경로를 사용한다.
+	bool GetBombHitUnderCursor(FHitResult& OutHit) const;
 };

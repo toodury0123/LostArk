@@ -2,12 +2,17 @@
 
 
 #include "Monster/BaseMonster.h"
+#include "Animation/AnimInstance.h"
 #include "GameFramework/CharacterMovementComponent.h"
 
 #include "Kismet/GameplayStatics.h"
 #include "Components/CapsuleComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "EngineUtils.h"
+#include "Engine/DamageEvents.h"
 
 #include "AIController.h"
+#include "Navigation/PathFollowingComponent.h"
 
 #include "Player/LostArkCharacter.h"
 #include "Level/WaveManager.h"
@@ -33,10 +38,61 @@ void ABaseMonster::BeginPlay()
 
 	FindTarget();
 
+	// Rampage 애님 블루프린트는 가속도를 읽어 이동 모션으로 전환한다.
+	GetCharacterMovement()->GetNavMovementProperties()->bUseAccelerationForPaths = true;
+
+	// 생성 시 서로의 캡슐 이동 검사에서만 제외해 조준과 폭발 판정은 유지한다.
+	UCapsuleComponent* Capsule = GetCapsuleComponent();
+	for (TActorIterator<ABaseMonster> It(GetWorld()); It; ++It)
+	{
+		ABaseMonster* OtherMonster = *It;
+		if (OtherMonster != this && IsValid(OtherMonster))
+		{
+			if (UCapsuleComponent* OtherCapsule = OtherMonster->GetCapsuleComponent(); IsValid(OtherCapsule))
+			{
+				Capsule->IgnoreActorWhenMoving(OtherMonster, true);
+				OtherCapsule->IgnoreActorWhenMoving(this, true);
+			}
+		}
+	}
+
+	// 생성 몽타주가 실제로 재생될 때만 기존 AI 행동을 잠근다.
+	if (USkeletalMeshComponent* MonsterMesh = GetMesh(); IsValid(MonsterMesh) && IsValid(RespawnMontage))
+	{
+		UAnimInstance* AnimInstance = MonsterMesh->GetAnimInstance();
+		if (IsValid(AnimInstance) && PlayAnimMontage(RespawnMontage) > 0.f)
+		{
+			bIsRespawning = true;
+			GetCharacterMovement()->StopMovementImmediately();
+
+			FOnMontageEnded EndDelegate;
+			EndDelegate.BindUObject(this, &ABaseMonster::OnRespawnMontageEnded);
+			AnimInstance->Montage_SetEndDelegate(EndDelegate, RespawnMontage);
+		}
+	}
 
 	UE_LOG(LogTemp, Warning, TEXT("Monster BeginPlay / Target: %s / Controller: %s"),
 		targetPlayer ? TEXT("Valid") : TEXT("Null"),
 		GetController() ? TEXT("Valid") : TEXT("Null"));
+}
+
+void ABaseMonster::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (UCapsuleComponent* Capsule = GetCapsuleComponent(); IsValid(Capsule))
+	{
+		for (AActor* IgnoredActor : Capsule->CopyArrayOfMoveIgnoreActors())
+		{
+			if (ABaseMonster* OtherMonster = Cast<ABaseMonster>(IgnoredActor); IsValid(OtherMonster))
+			{
+				if (UCapsuleComponent* OtherCapsule = OtherMonster->GetCapsuleComponent(); IsValid(OtherCapsule))
+				{
+					OtherCapsule->IgnoreActorWhenMoving(this, false);
+				}
+			}
+		}
+	}
+
+	Super::EndPlay(EndPlayReason);
 }
 
 // Init
@@ -56,7 +112,21 @@ void ABaseMonster::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 
-	if (!targetPlayer)
+	// 생성 연출이 끝난 뒤부터 매 프레임 기존 추적과 공격 범위를 확인한다.
+	if (bIsDead)
+		return;
+
+	if (IsValid(targetPlayer) && targetPlayer->IsDead())
+	{
+		StopForDeadTarget(targetPlayer);
+		return;
+	}
+
+	bStoppedForDeadTarget = false;
+	if (bIsRespawning)
+		return;
+
+	if (!IsValid(targetPlayer))
 	{
 		FindTarget();
 		return;
@@ -75,11 +145,36 @@ void ABaseMonster::Tick(float DeltaTime)
 	}
 }
 
+void ABaseMonster::StopForDeadTarget(const ALostArkCharacter* DeadPlayer)
+{
+	if (bIsDead || bStoppedForDeadTarget || targetPlayer != DeadPlayer)
+		return;
+
+	bStoppedForDeadTarget = true;
+
+	// 경로 추적과 남은 이동 입력을 함께 취소해 제자리에서 멈춘다.
+	if (AAIController* MonsterController = Cast<AAIController>(GetController()); IsValid(MonsterController))
+	{
+		MonsterController->StopMovement();
+	}
+	GetCharacterMovement()->StopMovementImmediately();
+	ConsumeMovementInputVector();
+
+	// 공격 플래그가 먼저 초기화된 경우에도 재생 중인 공격 몽타주는 중단한다.
+	GetWorldTimerManager().ClearTimer(AttackTimerHandle);
+	if (UAnimInstance* AnimInstance = GetMesh()->GetAnimInstance();
+		IsValid(AnimInstance) && IsValid(AttackMontage) && AnimInstance->Montage_IsActive(AttackMontage))
+	{
+		AnimInstance->Montage_Stop(0.f, AttackMontage);
+	}
+	ResetAttack();
+}
+
 // ====================== Attack Proccess ==================== //
 
 void ABaseMonster::Attack()
 {
-	if (!AttackMontage)
+	if (bIsRespawning || bIsDead || !AttackMontage || !IsValid(targetPlayer) || targetPlayer->IsDead())
 		return;
 
 	if (bIsAttacking)
@@ -87,7 +182,21 @@ void ABaseMonster::Attack()
 
 	bIsAttacking = true;
 
+	// 공격이 시작되면 경로 추적의 이동 요청도 함께 중단한다.
+	if (AAIController* MonsterController = Cast<AAIController>(GetController()); IsValid(MonsterController))
+	{
+		MonsterController->StopMovement();
+	}
 	GetCharacterMovement()->StopMovementImmediately();
+	ConsumeMovementInputVector();
+
+	if (IsValid(targetPlayer))
+	{
+		const FVector ToTarget = targetPlayer->GetActorLocation() - GetActorLocation();
+		FRotator AttackRotation = FVector(ToTarget.X, ToTarget.Y, 0.0).Rotation();
+		AttackRotation.Yaw += 180.f;
+		SetActorRotation(AttackRotation);
+	}
 
 	const float MontageDuration = PlayAnimMontage(AttackMontage);
 
@@ -109,7 +218,8 @@ void ABaseMonster::Attack()
 
 void ABaseMonster::AttackHit()
 {
-	if (!targetPlayer)
+	// 사망 직후 같은 프레임에 실행되는 공격 노티파이도 무시한다.
+	if (bIsRespawning || bIsDead || !IsValid(targetPlayer) || targetPlayer->IsDead())
 		return;
 
 	if (!IsTargetInAttackRange())
@@ -135,23 +245,44 @@ float ABaseMonster::TakeDamage(
 	AActor* DamageCauser
 )
 {
-	OnDamaged(DamageAmount);
+	// 리스폰 몽타주가 끝날 때까지 체력을 유지하고 실제 적용된 피해를 0으로 반환한다.
+	if (bIsRespawning || HasDeadPlayerTarget())
+	{
+		return 0.f;
+	}
+
+	// Z 스킬의 직접 피해로 처치하면 소모한 아이덴티티를 다시 충전하지 않는다.
+	const bool bChargeIdentityOnDeath = DamageEvent.DamageTypeClass != UIdentitySkillDamageType::StaticClass();
+	OnDamaged(DamageAmount, bChargeIdentityOnDeath);
 
 	return DamageAmount;
 }
 
-void ABaseMonster::OnDamaged(float Damage)
+void ABaseMonster::OnDamaged(float Damage, bool bChargeIdentityOnDeath)
 {
+	// 사망 전에 발사된 투사체나 예약된 피해도 플레이어 사망 뒤에는 적용하지 않는다.
+	if (HasDeadPlayerTarget())
+	{
+		return;
+	}
+
 	currentHP -= Damage;
 
 	if (currentHP <= 0.0f)
 	{
 		currentHP = 0.0f;
-		DieProcess();
+		DieProcess(bChargeIdentityOnDeath);
 	}
 }
 
-void ABaseMonster::DieProcess()
+bool ABaseMonster::HasDeadPlayerTarget() const
+{
+	const ALostArkCharacter* Player = IsValid(targetPlayer) ? targetPlayer
+		: Cast<ALostArkCharacter>(UGameplayStatics::GetPlayerCharacter(this, 0));
+	return IsValid(Player) && Player->IsDead();
+}
+
+void ABaseMonster::DieProcess(bool bChargeIdentityOnDeath)
 {
 	if (bIsDead)
 	{
@@ -160,13 +291,24 @@ void ABaseMonster::DieProcess()
 
 	bIsDead = true;
 
-	if (WaveManager)
+	// 배치·웨이브 몬스터 모두 사망 확정 시 한 번만 아이덴티티를 충전한다.
+	if (ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(
+		UGameplayStatics::GetPlayerCharacter(this, 0)); bChargeIdentityOnDeath && IsValid(PlayerCharacter))
+	{
+		PlayerCharacter->ChargeIdentityFromMonster();
+	}
+
+	if (IsValid(WaveManager))
 	{
 		WaveManager->OnMonsterKilled();
 	}
 
 	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 
+	if (AAIController* MonsterController = Cast<AAIController>(GetController()); IsValid(MonsterController))
+	{
+		MonsterController->StopMovement();
+	}
 	GetCharacterMovement()->StopMovementImmediately();
 	GetCharacterMovement()->DisableMovement();
 
@@ -217,19 +359,27 @@ ALostArkCharacter* ABaseMonster::FindTarget()
 
 void ABaseMonster::MoveToTarget(float DeltaTime)
 {
-	FVector direction =	targetPlayer->GetActorLocation() - GetActorLocation();
+	if (bIsRespawning || bIsDead || !IsValid(targetPlayer))
+		return;
 
-	direction.Z = 0.0f;
+	AAIController* MonsterController = Cast<AAIController>(GetController());
+	if (!IsValid(MonsterController))
+		return;
 
-	if (!direction.IsNearlyZero())
+	// 이동하는 플레이어를 따라 활성 경로가 갱신되므로 경로가 없을 때만 새 요청을 보낸다.
+	if (MonsterController->GetMoveStatus() == EPathFollowingStatus::Idle
+		&& GetWorld()->GetTimeSeconds() >= NextChaseRequestTime)
 	{
-		direction.Normalize();
+		NextChaseRequestTime = GetWorld()->GetTimeSeconds() + 0.25;
+		MonsterController->MoveToActor(targetPlayer, 0.f, false, true, true);
+	}
 
-		AddMovementInput(direction, 1.0f);
-
-		FRotator targetRotation = direction.Rotation();
+	// 기존 메시 방향 보정값을 유지하고 실제 이동 방향을 바라본다.
+	const FVector Direction(GetVelocity().X, GetVelocity().Y, 0.0);
+	if (!Direction.IsNearlyZero())
+	{
+		FRotator targetRotation = Direction.Rotation();
 		targetRotation.Yaw += 180.f;
-
 		SetActorRotation(targetRotation);
 	}
 }
@@ -245,6 +395,11 @@ bool ABaseMonster::IsTargetInAttackRange() const
 	);
 
 	return Distance <= attackRange;
+}
+
+void ABaseMonster::OnRespawnMontageEnded(UAnimMontage* Montage, bool bInterrupted)
+{
+	bIsRespawning = false;
 }
 
 void ABaseMonster::OnDeathMontageEnded(UAnimMontage* Montage, bool bInterrupted)

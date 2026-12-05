@@ -16,10 +16,15 @@
 #include "GameFramework/SpringArmComponent.h"
 
 #include "Player/LostArkCharacter.h"
+#include "Monster/BaseMonster.h"
+#include "Components/CapsuleComponent.h"
+#include "Engine/World.h"
+#include "InputKeyEventArgs.h"
+#include "Navigation/PathFollowingComponent.h"
 
 ALostArkPlayerController::ALostArkPlayerController()
 {
-	// ViewPort ¿¡¼­ Mouse È°¼ºÈ­ ÄÚµå
+	// ViewPort ï¿½ï¿½ï¿½ï¿½ Mouse È°ï¿½ï¿½È­ ï¿½Úµï¿½
     bShowMouseCursor = true;
     bEnableClickEvents = true;
     bEnableMouseOverEvents = true;
@@ -51,12 +56,24 @@ void ALostArkPlayerController::BeginPlay()
             Subsystem->AddMappingContext(IMC_LostArk, 0);
         }
     }
-	// ½ÃÀÛ Á¶ÀÛ Àá±İÀº Ä³¸¯ÅÍÀÇ 3ÃÊ ¿¬Ãâ¿¡¼­ °ü¸®ÇÑ´Ù.
+	LockMove(5.0f);
 }
 
 void ALostArkPlayerController::SetupInputComponent()
 {
 	Super::SetupInputComponent();
+
+	// ï¿½ï¿½ï¿½ï¿½ï¿½Ì½ï¿½ï¿½Ù·ï¿½ ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½Ìµï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½Ñ´ï¿½.
+	if (IsValid(InputComponent))
+	{
+		InputComponent->BindKey(EKeys::SpaceBar, IE_Pressed, this, &ALostArkPlayerController::OnSlide);
+		InputComponent->BindKey(EKeys::Two, IE_Pressed, this, &ALostArkPlayerController::OnGrenade);
+		InputComponent->BindKey(EKeys::Z, IE_Pressed, this, &ALostArkPlayerController::OnPersonalSkill);
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
+		InputComponent->BindKey(EKeys::X, IE_Pressed, this, &ALostArkPlayerController::OnFillIdentityGauge);
+#endif
+		InputComponent->BindKey(EKeys::T, IE_Pressed, this, &ALostArkPlayerController::ToggleAutoMove);
+	}
 
 	if (UEnhancedInputComponent* EnhancedInput =
 		Cast<UEnhancedInputComponent>(InputComponent))
@@ -69,24 +86,74 @@ void ALostArkPlayerController::SetupInputComponent()
 	}
 }
 
+bool ALostArkPlayerController::InputKey(const FInputKeyEventArgs& Params)
+{
+	if ((Params.Event == IE_Pressed || Params.Event == IE_DoubleClick)
+		&& Params.Key != EKeys::T && IsAutoMoveActive())
+	{
+		CancelCurrentMove();
+	}
+
+	return Super::InputKey(Params);
+}
+
+bool ALostArkPlayerController::IsAutoMoveActive() const
+{
+	if (!AutoMoveRequestId.IsValid())
+	{
+		return false;
+	}
+
+	const UPathFollowingComponent* PathFollowing = FindComponentByClass<UPathFollowingComponent>();
+	return IsValid(PathFollowing) && PathFollowing->GetStatus() != EPathFollowingStatus::Idle
+		&& PathFollowing->GetCurrentRequestId() == AutoMoveRequestId;
+}
+
+void ALostArkPlayerController::ToggleAutoMove()
+{
+	if (IsAutoMoveActive())
+	{
+		CancelCurrentMove();
+		return;
+	}
+
+	const ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(GetPawn());
+	FVector Destination;
+	if (!bCanMove || !IsValid(PlayerCharacter) || PlayerCharacter->IsActionLocked()
+		|| PlayerCharacter->IsMovementLocked() || !GetMouseWorldLocation(Destination))
+	{
+		return;
+	}
+
+	// ëˆ„ë¥¸ ìˆœê°„ì˜ ì»¤ì„œ ì§€ì ìœ¼ë¡œ ê²½ë¡œë¥¼ í•œ ë²ˆë§Œ ìš”ì²­í•œë‹¤.
+	UAIBlueprintHelperLibrary::SimpleMoveToLocation(this, Destination);
+	const UPathFollowingComponent* PathFollowing = FindComponentByClass<UPathFollowingComponent>();
+	if (IsValid(PathFollowing) && PathFollowing->GetStatus() != EPathFollowingStatus::Idle)
+	{
+		AutoMoveRequestId = PathFollowing->GetCurrentRequestId();
+	}
+}
+
+// ìœ íš¨í•œ ì–‘ìˆ˜ ì‹œê°„ì—ë§Œ íƒ€ì´ë¨¸ë¥¼ ë“±ë¡í•´ 0ì´ˆ ì„¤ì •ì—ì„œë„ ì ê¸ˆì´ ë‚¨ì§€ ì•Šê²Œ í•œë‹¤.
 void ALostArkPlayerController::LockMove(float Duration)
 {
-	bCanMove = false;
-
+	GetWorldTimerManager().ClearTimer(MoveLockTimerHandle);
+	bCanMove = !FMath::IsFinite(Duration) || Duration <= 0.f;
+	if (bCanMove) { return; }
 	CancelCurrentMove();
-
-	GetWorldTimerManager().SetTimer(
-		MoveLockTimerHandle,
-		this,
-		&ALostArkPlayerController::UnlockMove,
-		Duration,
-		false
-	);
+	GetWorldTimerManager().SetTimer(MoveLockTimerHandle, this,
+		&ALostArkPlayerController::UnlockMove, Duration, false);
 }
 
 void ALostArkPlayerController::UnlockMove()
 {
 	bCanMove = true;
+}
+
+void ALostArkPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	GetWorldTimerManager().ClearTimer(MoveLockTimerHandle);
+	Super::EndPlay(EndPlayReason);
 }
 
 bool ALostArkPlayerController::GetMouseWorldLocation(FVector& OutLocation)
@@ -113,7 +180,7 @@ void ALostArkPlayerController::OnLeftClick(const FInputActionValue& InputValue)
 		return;
 	}
 
-	// ½ºÅ³ »ç¿ë ÁßÀÌ¸é ÁÂÅ¬¸¯ ÀÔ·Â Â÷´Ü
+	// ï¿½ï¿½Å³ ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½Ì¸ï¿½ ï¿½ï¿½Å¬ï¿½ï¿½ ï¿½Ô·ï¿½ ï¿½ï¿½ï¿½ï¿½
 	if (PlayerCharacter->IsActionLocked() || PlayerCharacter->IsMovementLocked())
 	{
 		UE_LOG(LogTemp, Error, TEXT("LEFT CLICK BLOCKED BY ACTION LOCK"));
@@ -121,8 +188,15 @@ void ALostArkPlayerController::OnLeftClick(const FInputActionValue& InputValue)
 	}
 	
 	FHitResult Hit;
+	FVector2D CursorPosition;
+	if (!GetMousePosition(CursorPosition.X, CursorPosition.Y))
+	{
+		return;
+	}
 
-	if (!GetHitResultUnderCursor(ECC_Visibility, false, Hit))
+	// ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½Í¸ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ ï¿½Ã·ï¿½ï¿½Ì¾ï¿½ ï¿½Ú½ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½Ø¼ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ ï¿½Êµï¿½ï¿½ï¿½ ï¿½Ñ´ï¿½.
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(BasicAttackTarget), false, PlayerCharacter);
+	if (!GetHitResultAtScreenPosition(CursorPosition, ECC_Visibility, Query, Hit))
 	{
 		return;
 	}
@@ -163,6 +237,7 @@ void ALostArkPlayerController::Attack(const FHitResult& Hit)
 
 void ALostArkPlayerController::Move(const FInputActionValue& InputValue)
 {
+	if (!bCanMove || IsAutoMoveActive()) { return; }
 	UE_LOG(LogTemp, Error,
 		TEXT("MOVE CALLED / VALUE = %f"),
 		InputValue.Get<float>());
@@ -178,16 +253,10 @@ void ALostArkPlayerController::Move(const FInputActionValue& InputValue)
 	UE_LOG(
 		LogTemp,
 		Error,
-		TEXT("Move / MovementLock=%d / ActionLock=%d / CanMove=%d"),
+		TEXT("Move / MovementLock=%d / ActionLock=%d"),
 		PlayerCharacter->IsMovementLocked(),
-		PlayerCharacter->IsActionLocked(),
-		bCanMove
+		PlayerCharacter->IsActionLocked()
 	);
-
-	if (!bCanMove)
-	{
-		return;
-	}
 
 	if (PlayerCharacter->IsMovementLocked())
 	{
@@ -276,14 +345,14 @@ void ALostArkPlayerController::OnBomb()
 		return;
 	}
 
-	// ´Ù¸¥ Çàµ¿ ÁßÀÌ¸é Bomb ÀÔ·Â Â÷´Ü
+	// ï¿½Ù¸ï¿½ ï¿½àµ¿ ï¿½ï¿½ï¿½Ì¸ï¿½ Bomb ï¿½Ô·ï¿½ ï¿½ï¿½ï¿½ï¿½
 	if (LostArkCharacter->IsActionLocked())
 	{
 		UE_LOG(LogTemp, Error, TEXT("MOVE BLOCKED - ACTION LOCK"));
 		return;
 	}
 
-	// Bomb ÄğÅ¸ÀÓ ÁßÀÌ¸é 1 ÀÔ·Â Â÷´Ü
+	// Bomb ï¿½ï¿½Å¸ï¿½ï¿½ ï¿½ï¿½ï¿½Ì¸ï¿½ 1 ï¿½Ô·ï¿½ ï¿½ï¿½ï¿½ï¿½
 	if (!LostArkCharacter->CanBomb())
 	{
 		UE_LOG(LogTemp, Warning, TEXT("BOMB INPUT BLOCKED - COOLDOWN"));
@@ -292,7 +361,7 @@ void ALostArkPlayerController::OnBomb()
 
 	FHitResult Hit;
 
-	if (!GetHitResultUnderCursor(ECC_Visibility, false, Hit))
+	if (!GetBombHitUnderCursor(Hit))
 	{
 		return;
 	}
@@ -307,8 +376,46 @@ void ALostArkPlayerController::OnBomb()
 	LostArkCharacter->BombAttack(Hit);
 }
 
+void ALostArkPlayerController::OnGrenade()
+{
+	if (ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(GetPawn()); IsValid(PlayerCharacter))
+	{
+		FHitResult Hit;
+		if (PlayerCharacter->CanGrenade() && GetBombHitUnderCursor(Hit))
+		{
+			PlayerCharacter->GrenadeAttack(Hit);
+		}
+	}
+}
+
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
+void ALostArkPlayerController::OnFillIdentityGauge()
+{
+	ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(GetPawn());
+	if (IsValid(PlayerCharacter) && !PlayerCharacter->IsDead())
+	{
+		PlayerCharacter->FillIdentityGaugeForTesting();
+	}
+}
+#endif
+
+void ALostArkPlayerController::OnPersonalSkill()
+{
+	if (ALostArkCharacter* PlayerCharacter = Cast<ALostArkCharacter>(GetPawn()); IsValid(PlayerCharacter))
+	{
+		// ê¸°ì¡´ ë²”ìœ„ ìŠ¤í‚¬ ì¡°ì¤€ì„ ì¬ì‚¬ìš©í•´ ëª¬ìŠ¤í„° ìœ„ì— ì»¤ì„œê°€ ìˆì–´ë„ ì¶©ê²©íŒŒë¥¼ ì§€ë©´ì— ë†“ëŠ”ë‹¤.
+		FHitResult Hit;
+		if (GetBombHitUnderCursor(Hit) && Hit.bBlockingHit && Hit.ImpactNormal.Z >= 0.5f
+			&& !Cast<APawn>(Hit.GetActor()))
+		{
+			PlayerCharacter->Skill_Character_Personal(Hit.ImpactPoint);
+		}
+	}
+}
+
 void ALostArkPlayerController::CancelCurrentMove()
 {
+	AutoMoveRequestId = FAIRequestID::InvalidRequest;
 	StopMovement();
 }
 
@@ -320,4 +427,68 @@ bool ALostArkPlayerController::IsMonster(AActor* Actor) const
 	}
 
 	return Actor->ActorHasTag(TEXT("Monster"));
+}
+
+// ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ ï¿½Ìµï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½Ï¸ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½Ìµï¿½ï¿½ï¿½ ï¿½ï¿½Ã»ï¿½Ñ´ï¿½.
+void ALostArkPlayerController::OnSlide()
+{
+	if (!bCanMove) { return; }
+	if (ALostArkCharacter* SlidingCharacter = Cast<ALostArkCharacter>(GetPawn()); IsValid(SlidingCharacter))
+	{
+		SlidingCharacter->Slide();
+	}
+}
+
+
+bool ALostArkPlayerController::GetBombHitUnderCursor(FHitResult& OutHit) const
+{
+	float MouseX = 0.f, MouseY = 0.f;
+	FVector Start, Direction;
+	return GetMousePosition(MouseX, MouseY) &&
+		DeprojectScreenPositionToWorld(MouseX, MouseY, Start, Direction) &&
+		GetBombHitFromRay(Start, Start + Direction * HitResultTraceDistance, OutHit);
+}
+
+
+bool ALostArkPlayerController::GetBombHitFromRay(const FVector& TraceStart, const FVector& TraceEnd, FHitResult& OutHit) const
+{
+	UWorld* World = GetWorld();
+	if (!IsValid(World)) { return false; }
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(BombTarget), false, GetPawn());
+	const bool bWorldHit = World->LineTraceSingleByChannel(OutHit, TraceStart, TraceEnd, ECC_Visibility, Query);
+	float ClosestDistance = bWorldHit ? OutHit.Distance : FVector::Distance(TraceStart, TraceEnd);
+	FCollisionObjectQueryParams Pawns;
+	Pawns.AddObjectTypesToQuery(ECC_Pawn);
+	TArray<FHitResult> PawnHits;
+	World->LineTraceMultiByObjectType(PawnHits, TraceStart, TraceEnd, Pawns, Query);
+	ABaseMonster* Target = nullptr;
+	for (const FHitResult& Hit : PawnHits)
+	{
+		ABaseMonster* Monster = Cast<ABaseMonster>(Hit.GetActor());
+		// ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ ï¿½Ú³ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½Í´ï¿½ ï¿½ï¿½ Ç¥ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ ï¿½Ê´Â´ï¿½.
+		if (IsValid(Monster) && !Monster->bIsDead && Hit.Distance <= ClosestDistance)
+		{
+			ClosestDistance = Hit.Distance;
+			Target = Monster;
+			OutHit = Hit;
+		}
+	}
+	if (!IsValid(Target)) { return bWorldHit; }
+
+	// Ä¿ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½ï¿½ ï¿½Ú·ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ ï¿½Ê°ï¿½ ï¿½Ï°ï¿½ ï¿½ï¿½ï¿½ï¿½ ï¿½ß½ï¿½ï¿½ï¿½ Ç¥ï¿½ï¿½ ï¿½ß¹ï¿½ ï¿½Ù´ï¿½ï¿½ï¿½ï¿½ï¿½ ï¿½ï¿½ï¿½ï¿½ï¿½.
+	const UCapsuleComponent* Capsule = Target->GetCapsuleComponent();
+	if (IsValid(Capsule))
+	{
+		FCollisionQueryParams GroundQuery(Query);
+		GroundQuery.AddIgnoredActor(Target);
+		const FVector GroundStart = Target->GetActorLocation();
+		FHitResult GroundHit;
+		if (World->LineTraceSingleByChannel(GroundHit, GroundStart,
+			GroundStart - FVector(0.f, 0.f, Capsule->GetScaledCapsuleHalfHeight() + 100.f), ECC_Visibility, GroundQuery) &&
+			GroundHit.ImpactNormal.Z >= 0.5f && !Cast<APawn>(GroundHit.GetActor()))
+		{
+			OutHit = GroundHit;
+		}
+	}
+	return true;
 }
