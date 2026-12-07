@@ -1033,6 +1033,17 @@ void ALostArkCharacter::SetMP(float MP)
 	UpdateVitalsHUD();
 }
 
+// 현재 HP와 MP의 비율을 HUD에 전달해 초기화 및 수치 변경을 표시한다.
+void ALostArkCharacter::UpdateVitalsHUD()
+{
+	if (IsValid(LostArkHUD))
+	{
+		LostArkHUD->UpdatePlayerVitals(
+			maxHP > 0.f ? currentHP / maxHP : 0.f,
+			maxMP > 0.f ? currentMP / maxMP : 0.f);
+	}
+}
+
 void ALostArkCharacter::SetIdentityGauge(float Value)
 {
 	if (FMath::IsNaN(Value))

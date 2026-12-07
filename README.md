@@ -57,4 +57,5 @@ LostArk/
 ## 추가 콘텐츠 팩
 - Paragon: Rampage
 - Paragon: Twinblast
+- Paragon: Sevarog
 - [VP] Temples of Cambodia - Ruins exterior and interior
